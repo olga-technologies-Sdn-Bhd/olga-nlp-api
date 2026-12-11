@@ -48,6 +48,25 @@ public sealed class EmbeddingJobProcessorTests
         Assert.Equal("MATCH_READY", (await db.Intents.SingleAsync()).Status);
     }
 
+    [Fact]
+    public async Task Interrupted_job_keeps_its_lease_for_recovery()
+    {
+        await using var db = CreateDatabase();
+        var (_, job) = AddPendingJob(db);
+        var lease = DateTimeOffset.UtcNow.AddMinutes(2);
+        job.LockedUntil = lease;
+        await db.SaveChangesAsync();
+        var processor = new EmbeddingJobProcessor(db, new InterruptedProvider(), new IntentRepository(db));
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => processor.ProcessAsync(job, default));
+
+        db.ChangeTracker.Clear();
+        var persisted = await db.ProcessingJobs.SingleAsync();
+        Assert.Equal("RUNNING", persisted.Status);
+        Assert.Equal(lease, persisted.LockedUntil);
+        Assert.Equal(0, persisted.AttemptCount);
+    }
+
     private static NlpDbContext CreateDatabase() => new(
         new DbContextOptionsBuilder<NlpDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString())
@@ -83,6 +102,13 @@ public sealed class EmbeddingJobProcessorTests
         db.Intents.Add(intent);
         db.ProcessingJobs.Add(job);
         return (intent, job);
+    }
+
+    private sealed class InterruptedProvider : IEmbeddingProvider
+    {
+        public string ModelVersion => "azure-text-embedding-3-small-1536-v1";
+        public Task<float[]> EmbedAsync(string text, CancellationToken ct) =>
+            throw new OperationCanceledException();
     }
 
     private sealed class StubProvider(bool throwOnCall = false) : IEmbeddingProvider
