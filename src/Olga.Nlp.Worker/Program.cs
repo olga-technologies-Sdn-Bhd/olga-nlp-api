@@ -52,8 +52,8 @@ public sealed class EmbeddingJobWorker(IServiceScopeFactory scopes, ILogger<Embe
         {
             try
             {
-                var processed = await ProcessBatchAsync(stoppingToken);
-                if (processed == 0) await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken);
+                var processed = await ProcessNextAsync(stoppingToken);
+                if (!processed) await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken);
             }
             catch (RetryLimitExceededException)
             {
@@ -68,44 +68,43 @@ public sealed class EmbeddingJobWorker(IServiceScopeFactory scopes, ILogger<Embe
         }
     }
 
-    private async Task<int> ProcessBatchAsync(CancellationToken ct)
+    private async Task<bool> ProcessNextAsync(CancellationToken ct)
     {
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<NlpDbContext>();
         var processor = scope.ServiceProvider.GetRequiredService<EmbeddingJobProcessor>();
-        var jobs = await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        var job = await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
         {
             db.ChangeTracker.Clear();
             await using var leaseTransaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
             // Row locks are transaction-local so PgBouncer transaction pooling cannot leak worker state.
             var leased = await db.ProcessingJobs.FromSqlRaw("""
                 SELECT * FROM nlp.nlp_processing_job
-                WHERE status IN ('PENDING', 'FAILED')
-                  AND available_at <= CURRENT_TIMESTAMP
-                  AND (locked_until IS NULL OR locked_until < CURRENT_TIMESTAMP)
-                ORDER BY available_at
-                LIMIT 25
+                WHERE (status IN ('PENDING', 'FAILED') AND available_at <= CURRENT_TIMESTAMP
+                       AND (locked_until IS NULL OR locked_until <= CURRENT_TIMESTAMP))
+                   OR (status = 'RUNNING' AND (locked_until IS NULL OR locked_until <= CURRENT_TIMESTAMP))
+                ORDER BY available_at, job_id
+                LIMIT 1
                 FOR UPDATE SKIP LOCKED
                 """).ToListAsync(ct);
 
-            var leaseTime = DateTimeOffset.UtcNow;
-            foreach (var job in leased)
+            var next = leased.SingleOrDefault();
+            if (next is not null)
             {
-                job.Status = "RUNNING";
-                job.LockedUntil = leaseTime.AddMinutes(2);
-                job.UpdatedAt = leaseTime;
+                var leaseTime = DateTimeOffset.UtcNow;
+                next.Status = "RUNNING";
+                next.LockedUntil = leaseTime.AddMinutes(2);
+                next.UpdatedAt = leaseTime;
+                await db.SaveChangesAsync(ct);
             }
-            await db.SaveChangesAsync(ct);
             await leaseTransaction.CommitAsync(ct);
-            return leased;
+            return next;
         });
 
-        foreach (var job in jobs)
-        {
-            await processor.ProcessAsync(job, ct);
-            if (job.Status is "FAILED" or "DEAD")
-                logger.LogWarning("Embedding job {JobId} failed with {ErrorCode} on attempt {AttemptCount}", job.JobId, job.ErrorCode, job.AttemptCount);
-        }
-        return jobs.Count;
+        if (job is null) return false;
+        await processor.ProcessAsync(job, ct);
+        if (job.Status is "FAILED" or "DEAD")
+            logger.LogWarning("Embedding job {JobId} failed with {ErrorCode} on attempt {AttemptCount}", job.JobId, job.ErrorCode, job.AttemptCount);
+        return true;
     }
 }
