@@ -102,6 +102,14 @@ public sealed class SciScoringWorker(NpgsqlDataSource dataSource, ILogger<SciSco
     {
         try
         {
+            await using var current = dataSource.CreateCommand("SELECT nlp.is_current_sci_scoring_job(@job_id, NULL, false)");
+            Add(current, "job_id", job.JobId);
+            if (await current.ExecuteScalarAsync(ct) is not true)
+            {
+                await UpdateJobAsync(job, "DEAD", job.AfterLinkPk, job.ProcessedCount, "SCI_PROJECTION_SUPERSEDED", null, ct);
+                return;
+            }
+
             var config = await ReadConfigurationAsync(ct);
             var candidates = await ReadCandidatesAsync(job, ct);
             foreach (var candidate in candidates.Where(x => x.ForwardDistance is not null))
@@ -178,11 +186,16 @@ public sealed class SciScoringWorker(NpgsqlDataSource dataSource, ILogger<SciSco
             estimated = candidate.IsEstimated
         });
         await using var command = dataSource.CreateCommand("""
-            SELECT * FROM nlp.apply_sci_link_score_v2(
-              @score_run_id,@contact_link_pk,@venture_pk,@owner_intent_set_pk,@contact_intent_set_pk,
+            WITH current_job AS MATERIALIZED (
+                SELECT @contact_link_pk AS contact_link_pk
+                WHERE nlp.is_current_sci_scoring_job(@cause_event_id,@owner_intent_set_pk,true)
+            )
+            SELECT score.* FROM current_job
+            CROSS JOIN LATERAL nlp.apply_sci_link_score_v2(
+              @score_run_id,current_job.contact_link_pk,@venture_pk,@owner_intent_set_pk,@contact_intent_set_pk,
               @scoring_config_id,@semantic_component,@complementarity_component,@recency_component,
               @is_estimated,@explanation_json,@model_version,@preprocessing_version,@scorer_version,
-              @cause_event_id,@scored_at,true)
+              @cause_event_id,@scored_at,true) score
             """);
         Add(command, "score_run_id", StableId("run", stableKey));
         command.Parameters.AddWithValue("contact_link_pk", candidate.ContactLinkPk);
@@ -233,7 +246,7 @@ public sealed class SciScoringWorker(NpgsqlDataSource dataSource, ILogger<SciSco
             SELECT 'sci_done_'||substr(md5(job_id),1,32),'SCI_MEMBER',owner_member_id,'SciScoringCompleted.v1',
               jsonb_build_object('job_id',job_id,'owner_member_id',owner_member_id,'venture_pk',venture_pk,
                 'processed_count',processed_count,'scorer_version',@scorer_version,'scoring_config_id',@scoring_config_id)
-            FROM completed ON CONFLICT(outbox_event_id) DO NOTHING
+            FROM completed ON CONFLICT DO NOTHING
             """);
         command.Parameters.AddWithValue("after_link_pk",afterPk);command.Parameters.AddWithValue("processed_count",processed);
         Add(command,"job_id",job.JobId);Add(command,"scorer_version",config.ScorerVersion);Add(command,"scoring_config_id",config.Id);

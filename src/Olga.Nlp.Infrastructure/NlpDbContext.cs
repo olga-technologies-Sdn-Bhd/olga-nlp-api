@@ -108,7 +108,7 @@ public sealed class NlpDbContext(DbContextOptions<NlpDbContext> options) : DbCon
             e.ToTable("nlp_processing_job");
             e.HasKey(x => x.JobId);
             e.HasIndex(x => new { x.Status, x.AvailableAt }).HasDatabaseName("ix_nlp_processing_job_status_available");
-            e.HasIndex(x => new { x.IntentId, x.JobType }).IsUnique().HasFilter("status IN ('PENDING','RUNNING','FAILED')").HasDatabaseName("uq_nlp_processing_job_active_intent_type");
+            e.HasIndex(x => new { x.IntentId, x.JobType }).IsUnique().HasFilter("status IN ('PENDING','RUNNING')").HasDatabaseName("ux_nlp_processing_job_active");
             e.Property(x => x.JobId).HasMaxLength(64);
             e.Property(x => x.IntentId).HasMaxLength(64);
             e.Property(x => x.JobType).HasMaxLength(24).HasDefaultValue("EMBED");
@@ -251,7 +251,8 @@ public sealed class NlpDbContext(DbContextOptions<NlpDbContext> options) : DbCon
             e.Property(x => x.EventType).HasMaxLength(128);
             e.Property(x => x.PayloadJson).HasColumnType("jsonb");
             e.Property(x => x.OccurredAt).HasDefaultValueSql("CURRENT_TIMESTAMP");
-            e.Property(x => x.AttemptCount).HasDefaultValue(0);
+            // Always send the initial attempt count so the insert-only role needs no RETURNING read.
+            e.Property(x => x.AttemptCount).HasDefaultValue(0).ValueGeneratedNever();
         });
 
         b.Entity<MemberContextEligibilityProjectionRow>(e =>

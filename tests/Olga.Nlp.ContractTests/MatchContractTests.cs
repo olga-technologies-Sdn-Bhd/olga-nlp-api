@@ -11,6 +11,50 @@ public sealed class MatchContractTests : IClassFixture<WebApplicationFactory<Pro
     public MatchContractTests(WebApplicationFactory<Program> factory) => client = factory.CreateClient();
 
     [Fact]
+    public async Task Venture_intent_revision_reuses_the_component_ids_and_replays_the_save()
+    {
+        const string want = "Find distribution partners";
+        const string originalOffer = "Provide local distribution";
+        const string updatedOffer = "Provide cold-chain distribution";
+        var preview = await PreviewAsync(originalOffer);
+        var first = new VentureIntentSetUpsertRequest("contract-intent-set-1", "contract-venture", "contract-offer", "contract-want",
+            originalOffer, want, DateTimeOffset.UtcNow.AddDays(7),
+            System.Text.Json.JsonSerializer.SerializeToElement(new { tags = preview.CanonicalTags }),
+            Tags: preview.CanonicalTags, TagFingerprint: preview.TagFingerprint, PreviewedAt: preview.PreviewedAt);
+        await SaveAsync(first);
+
+        var updatedPreview = await PreviewAsync(updatedOffer);
+        var update = first with { IntentSetId = "contract-intent-set-2", OfferText = updatedOffer, PreviewedAt = updatedPreview.PreviewedAt };
+        var saved = await SaveAsync(update);
+        var replayed = await SaveAsync(update);
+
+        Assert.Equal(first.OfferIntentId, saved.Offer.IntentId);
+        Assert.Equal(first.WantIntentId, saved.Want.IntentId);
+        Assert.Equal("MATCH_READY", saved.Offer.Status);
+        Assert.Equal("MATCH_READY", saved.Want.Status);
+        Assert.Equal(saved.Offer.ETag, replayed.Offer.ETag);
+        Assert.Equal(saved.Want.ETag, replayed.Want.ETag);
+
+        async Task<PrimaryIntentPreviewResponse> PreviewAsync(string offer)
+        {
+            using var response = await client.PostAsync("/v1/primary-intents/preview",
+                JsonContent.Create(new PrimaryIntentPreviewRequest(offer, want, ["logistics"]), options: Json));
+            response.EnsureSuccessStatusCode();
+            return (await response.Content.ReadFromJsonAsync<PrimaryIntentPreviewResponse>(Json))!;
+        }
+
+        async Task<VentureIntentSetResponse> SaveAsync(VentureIntentSetUpsertRequest body)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/v1/venture-intent-sets")
+            { Content = JsonContent.Create(body, options: Json) };
+            request.Headers.Add("Idempotency-Key", body.IntentSetId);
+            using var response = await client.SendAsync(request);
+            Assert.Equal(System.Net.HttpStatusCode.Accepted, response.StatusCode);
+            return (await response.Content.ReadFromJsonAsync<VentureIntentSetResponse>(Json))!;
+        }
+    }
+
+    [Fact]
     public async Task Valid_local_search_returns_versioned_explainable_match()
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, "/v1/matches/search") { Content = JsonContent.Create(new MatchSearchRequest("contract-1", "a-want", "event-001", 7), options: Json) };
