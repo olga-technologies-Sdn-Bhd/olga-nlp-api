@@ -24,7 +24,8 @@ public interface IIntentRepository
 
 public interface IVentureIntentSetRepository
 {
-    Task BeginAsync(string memberId, VentureIntentSetUpsertRequest request, CancellationToken ct);
+    Task<VentureIntentSetResponse> SaveAsync(string memberId, VentureIntentSetUpsertRequest request,
+        Func<bool, CancellationToken, Task<VentureIntentSetResponse>> saveIntents, CancellationToken ct);
     Task BindIntentAsync(string memberId, string intentSetId, string intentId, CancellationToken ct);
     Task<PrimaryIntentHistoryPage> ListHistoryAsync(string memberId, string? cursor, int limit, CancellationToken ct);
 }
@@ -59,7 +60,8 @@ public interface IFeedbackRepository
 
 public interface IIntentService
 {
-    Task<IntentResponse> SaveAsync(string memberId, IntentUpsertRequest request, string? expectedETag, CancellationToken ct);
+    Task<IntentResponse> SaveAsync(string memberId, IntentUpsertRequest request, string? expectedETag, CancellationToken ct,
+        Func<CancellationToken, Task>? bindIntent = null);
     Task<IntentDetailResponse?> GetAsync(string memberId, string intentId, CancellationToken ct);
 }
 

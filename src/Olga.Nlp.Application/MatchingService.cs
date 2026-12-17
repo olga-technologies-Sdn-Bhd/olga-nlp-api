@@ -10,7 +10,8 @@ public sealed class IntentService(IIntentRepository intents, ITextNormalizer nor
 {
     private const string PreprocessingVersion = "normalizer-v1";
 
-    public async Task<IntentResponse> SaveAsync(string memberId, IntentUpsertRequest request, string? expectedETag, CancellationToken ct)
+    public async Task<IntentResponse> SaveAsync(string memberId, IntentUpsertRequest request, string? expectedETag, CancellationToken ct,
+        Func<CancellationToken, Task>? bindIntent = null)
     {
         if (!Enum.TryParse<IntentType>(request.IntentType, true, out var type)) throw new ArgumentException("INTENT_TYPE_INVALID");
         if (string.IsNullOrWhiteSpace(request.IntentId) || request.IntentId.Length > 64 ||
@@ -26,6 +27,7 @@ public sealed class IntentService(IIntentRepository intents, ITextNormalizer nor
             normalized.Language, normalized.ContainsPii, now, now, string.Empty);
 
         await intents.UpsertProcessingAsync(pending, expectedETag, ct);
+        if (bindIntent is not null) await bindIntent(ct);
         var processed = await dispatcher.DispatchAsync(pending, ct);
         var saved = processed ?? await intents.GetAsync(memberId, request.IntentId, ct) ?? pending;
 
@@ -94,19 +96,31 @@ public sealed class VentureIntentSetService(IVentureIntentSetRepository sets, II
             || request.PreviewedAt is null || request.PreviewedAt > DateTimeOffset.UtcNow.AddMinutes(1))
             throw new ArgumentException("PRIMARY_INTENT_PREVIEW_REQUIRED");
         request = request with { Tags = canonicalTags, TagFingerprint = fingerprint };
-        await sets.BeginAsync(memberId, request, ct);
-        var currentOffer = await intents.GetAsync(memberId, request.OfferIntentId, ct);
-        await intents.SaveAsync(memberId, new(request.OfferIntentId, request.VentureId, "OFFER", request.OfferText, request.ExpiresAt, request.Category, request.Industry, request.Geography, request.Language), currentOffer?.ETag, ct);
-        await sets.BindIntentAsync(memberId, request.IntentSetId, request.OfferIntentId, ct);
-        var currentWant = await intents.GetAsync(memberId, request.WantIntentId, ct);
-        await intents.SaveAsync(memberId, new(request.WantIntentId, request.VentureId, "WANT", request.WantText, request.ExpiresAt, request.Category, request.Industry, request.Geography, request.Language), currentWant?.ETag, ct);
-        await sets.BindIntentAsync(memberId, request.IntentSetId, request.WantIntentId, ct);
-        var storedOffer = await intents.GetAsync(memberId, request.OfferIntentId, ct) ?? throw new InvalidOperationException("VENTURE_OFFER_INTENT_MISSING");
-        var storedWant = await intents.GetAsync(memberId, request.WantIntentId, ct) ?? throw new InvalidOperationException("VENTURE_WANT_INTENT_MISSING");
-        return new(request.IntentSetId, request.VentureId,
-            new(storedOffer.IntentId, storedOffer.Status, storedOffer.ModelVersion ?? string.Empty, storedOffer.PreprocessingVersion, storedOffer.NormalizedHash, storedOffer.Language, storedOffer.ContainsPii, storedOffer.UpdatedAt, storedOffer.ETag),
-            new(storedWant.IntentId, storedWant.Status, storedWant.ModelVersion ?? string.Empty, storedWant.PreprocessingVersion, storedWant.NormalizedHash, storedWant.Language, storedWant.ContainsPii, storedWant.UpdatedAt, storedWant.ETag),
-            fingerprint);
+        return await sets.SaveAsync(memberId, request, async (replay, token) =>
+        {
+            var offer = await SaveComponentAsync(request.OfferIntentId, "OFFER", request.OfferText, replay, token);
+            var want = await SaveComponentAsync(request.WantIntentId, "WANT", request.WantText, replay, token);
+            return new(request.IntentSetId, request.VentureId, offer, want, fingerprint);
+        }, ct);
+
+        async Task<IntentResponse> SaveComponentAsync(string intentId, string type, string value, bool replay, CancellationToken token)
+        {
+            var current = await intents.GetAsync(memberId, intentId, token);
+            if (current is not null && (current.ContextId != request.VentureId || current.IntentType != type))
+                throw new DomainConflictException("VENTURE_INTENT_BIND_FAILED");
+            if (replay && current is not null)
+            {
+                if (current.OriginalText != value || current.Category != request.Category
+                    || current.Industry != request.Industry || current.Geography != request.Geography)
+                    throw new DomainConflictException("VENTURE_INTENT_SET_CONFLICT");
+                return new(current.IntentId, current.Status, current.ModelVersion ?? string.Empty, current.PreprocessingVersion,
+                    current.NormalizedHash, current.Language, current.ContainsPii, current.UpdatedAt, current.ETag);
+            }
+
+            return await intents.SaveAsync(memberId,
+                new(intentId, request.VentureId, type, value, request.ExpiresAt, request.Category, request.Industry, request.Geography, request.Language),
+                current?.ETag, token, bindToken => sets.BindIntentAsync(memberId, request.IntentSetId, intentId, bindToken));
+        }
     }
 
     private static IReadOnlyList<string> CanonicalTags(IReadOnlyList<string> tags)

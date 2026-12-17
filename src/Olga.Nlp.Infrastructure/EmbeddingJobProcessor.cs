@@ -67,6 +67,12 @@ public sealed class EmbeddingJobProcessor(
             // before writing the embedding, outbox events or the final job status.
             db.ChangeTracker.Clear();
             await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            // Take the same lock as a venture save before locking its job row. Saves can
+            // then replace a running lease without deadlocking with a completing worker.
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                SELECT pg_advisory_xact_lock(hashtextextended(member_id, 0))
+                FROM nlp.nlp_intent WHERE intent_id={lease.IntentId}
+                """, ct);
             var matches = await db.ProcessingJobs.FromSqlInterpolated($"""
                 SELECT * FROM nlp.nlp_processing_job
                 WHERE job_id = {lease.JobId} AND status = 'RUNNING'

@@ -89,64 +89,7 @@ public sealed class IntentRepository(NlpDbContext db) : IIntentRepository
         await db.SaveChangesAsync(ct);
         if (db.Database.IsRelational())
         {
-            await db.Database.ExecuteSqlRawAsync("""
-                WITH activated AS (
-                    UPDATE nlp.venture_intent_set vis
-                       SET status='ACTIVE', updated_at=CURRENT_TIMESTAMP
-                     WHERE vis.venture_intent_set_pk=(SELECT venture_intent_set_pk FROM nlp.nlp_intent WHERE intent_id={0})
-                       AND vis.status='PROCESSING'
-                       AND 2=(SELECT count(DISTINCT i.intent_type) FROM nlp.nlp_intent i
-                              WHERE i.venture_intent_set_pk=vis.venture_intent_set_pk AND i.intent_type IN ('OFFER','WANT')
-                                AND i.status='MATCH_READY' AND i.expires_at>CURRENT_TIMESTAMP)
-                    RETURNING vis.venture_intent_set_pk, vis.owner_member_id, vis.venture_pk, vis.intent_set_id
-                ), superseded AS (
-                    UPDATE nlp.venture_intent_set previous
-                       SET status='SUPERSEDED', updated_at=CURRENT_TIMESTAMP
-                      FROM activated a
-                     WHERE previous.venture_pk=a.venture_pk
-                       AND previous.venture_intent_set_pk<>a.venture_intent_set_pk
-                       AND previous.status='ACTIVE'
-                    RETURNING previous.venture_intent_set_pk
-                ), state_changed AS (
-                    INSERT INTO social.sci_member_state (
-                        state_id, owner_member_id, primary_venture_pk, primary_intent_set_pk,
-                        projection_status, current_projection_version, projection_started_at)
-                    SELECT 'state_' || substr(md5(a.owner_member_id),1,32), a.owner_member_id,
-                           a.venture_pk, a.venture_intent_set_pk, 'RECALCULATING', 1, CURRENT_TIMESTAMP
-                    FROM activated a
-                    ON CONFLICT (owner_member_id) DO UPDATE SET
-                        primary_venture_pk=EXCLUDED.primary_venture_pk,
-                        primary_intent_set_pk=EXCLUDED.primary_intent_set_pk,
-                        projection_status='RECALCULATING',
-                        current_projection_version=social.sci_member_state.current_projection_version + 1,
-                        projection_started_at=CURRENT_TIMESTAMP,
-                        projection_completed_at=NULL,
-                        projection_error_code=NULL,
-                        updated_at=CURRENT_TIMESTAMP
-                    RETURNING owner_member_id, current_projection_version
-                ), published AS (
-                    INSERT INTO ops.outbox_event (
-                        outbox_event_id, aggregate_type, aggregate_id, event_type, payload_json, occurred_at)
-                    SELECT 'intent_' || substr(md5(a.intent_set_id),1,32), 'SCI_INTENT', a.intent_set_id,
-                           'SciPrimaryIntentChanged.v1',
-                           jsonb_build_object(
-                               'owner_member_id', a.owner_member_id,
-                               'intent_set_id', a.intent_set_id,
-                               'projection_version', s.current_projection_version),
-                           CURRENT_TIMESTAMP
-                    FROM activated a JOIN state_changed s ON s.owner_member_id=a.owner_member_id
-                    ON CONFLICT (outbox_event_id) DO NOTHING
-                    RETURNING aggregate_id
-                )
-                SELECT nlp.enqueue_sci_scoring_job(
-                    'sci_' || substr(md5(a.intent_set_id),1,32), a.owner_member_id, v.venture_id, a.owner_member_id,
-                    'OWNER_INTENT_READY', 'intent-ready:' || a.intent_set_id, CURRENT_TIMESTAMP)
-                FROM activated a
-                JOIN core.venture v ON v.venture_pk=a.venture_pk
-                JOIN state_changed s ON s.owner_member_id=a.owner_member_id
-                CROSS JOIN (SELECT count(*) FROM superseded) completed
-                CROSS JOIN (SELECT count(*) FROM published) emitted
-                """, [intentId], ct);
+            await db.Database.ExecuteSqlInterpolatedAsync($"SELECT nlp.activate_ready_venture_intent({intentId})", ct);
         }
         return await MapAsync(row, stored, ct) ?? throw new InvalidOperationException("INTENT_MAPPING_FAILED");
     }
@@ -210,17 +153,48 @@ public sealed class QueuedIntentProcessingDispatcher(NlpDbContext db) : IIntentP
 
     public async Task<Intent?> DispatchAsync(Intent intent, CancellationToken ct)
     {
-        var active = await db.ProcessingJobs.AnyAsync(x => x.IntentId == intent.IntentId && (x.Status == "PENDING" || x.Status == "RUNNING"), ct);
-        if (!active)
+        var now = DateTimeOffset.UtcNow;
+        if (db.Database.IsRelational())
         {
-            var now = DateTimeOffset.UtcNow;
+            // Use the deployed partial unique index. Resetting the lease advances row_version,
+            // so a worker that read the previous revision cannot complete this job.
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                WITH retired AS (
+                    UPDATE nlp.nlp_processing_job
+                    SET status='DEAD', error_code='INTENT_REVISION_SUPERSEDED', locked_until=NULL, updated_at={now}
+                    WHERE intent_id={intent.IntentId} AND job_type='EMBED' AND status='FAILED'
+                    RETURNING job_id
+                )
+                INSERT INTO nlp.nlp_processing_job (job_id, intent_id, job_type, status, available_at, created_at, updated_at)
+                SELECT {Guid.NewGuid().ToString("N")}, {intent.IntentId}, 'EMBED', 'PENDING', {now}, {now}, {now}
+                FROM (SELECT count(*) FROM retired) completed
+                ON CONFLICT (intent_id, job_type) WHERE status IN ('PENDING','RUNNING') DO UPDATE SET
+                    status='PENDING', attempt_count=0, available_at=EXCLUDED.available_at,
+                    locked_until=NULL, error_code=NULL, updated_at=EXCLUDED.updated_at
+                """, ct);
+            return null;
+        }
+
+        var active = await db.ProcessingJobs.SingleOrDefaultAsync(x => x.IntentId == intent.IntentId && x.JobType == "EMBED"
+            && (x.Status == "PENDING" || x.Status == "RUNNING" || x.Status == "FAILED"), ct);
+        if (active is null)
+        {
             db.ProcessingJobs.Add(new NlpProcessingJobRow
             {
                 JobId = Guid.NewGuid().ToString("N"), IntentId = intent.IntentId, JobType = "EMBED",
                 Status = "PENDING", AvailableAt = now, CreatedAt = now, UpdatedAt = now
             });
-            await db.SaveChangesAsync(ct);
         }
+        else
+        {
+            active.Status = "PENDING";
+            active.AttemptCount = 0;
+            active.AvailableAt = now;
+            active.LockedUntil = null;
+            active.ErrorCode = null;
+            active.UpdatedAt = now;
+        }
+        await db.SaveChangesAsync(ct);
         return null;
     }
 }

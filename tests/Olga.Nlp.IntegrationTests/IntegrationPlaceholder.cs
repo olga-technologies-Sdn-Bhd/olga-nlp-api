@@ -18,10 +18,20 @@ public sealed class ProcessingJobIntegrationTests
         var dispatcher = new QueuedIntentProcessingDispatcher(db);
 
         await dispatcher.DispatchAsync(intent, default);
+        var leased = await db.ProcessingJobs.SingleAsync();
+        leased.Status = "RUNNING";
+        leased.AttemptCount = 4;
+        leased.LockedUntil = now.AddMinutes(2);
+        leased.ErrorCode = "EMBEDDING_PROVIDER_FAILED";
+        await db.SaveChangesAsync();
+
         await dispatcher.DispatchAsync(intent, default);
 
         var job = await db.ProcessingJobs.SingleAsync();
         Assert.Equal("PENDING", job.Status);
         Assert.Equal("intent", job.IntentId);
+        Assert.Equal(0, job.AttemptCount);
+        Assert.Null(job.LockedUntil);
+        Assert.Null(job.ErrorCode);
     }
 }
