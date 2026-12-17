@@ -55,7 +55,7 @@ public sealed class MemberGeneralProfileEmbeddingWorker(
                    profile.headline,profile.role_category,profile.professional_summary,model.preprocessing_version,profile.updated_at
             FROM social.contact_link link
             JOIN iam.member member ON member.member_id=link.contact_member_id AND member.status='ACTIVE' AND member.deleted_at IS NULL
-            JOIN core.member_profile profile ON profile.member_id=member.member_id AND profile.status='ACTIVE'
+            JOIN core.member_profile profile ON profile.member_id=member.member_id AND profile.profile_status='ACTIVE'
             JOIN social.sci_member_state state ON state.owner_member_id=link.owner_member_id
               AND state.primary_venture_pk IS NOT NULL AND state.primary_intent_set_pk IS NOT NULL
             JOIN nlp.nlp_model_version model ON model.model_version=@model_version AND model.status='ACTIVE'
