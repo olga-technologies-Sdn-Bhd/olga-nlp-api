@@ -50,11 +50,11 @@ public sealed class MatchingIntegrationTests
         foreach (var member in new[] { "A", "B", "BLOCKED" }) db.MemberEligibility.Add(new() { MemberId = member, ContextId = "event", IsLive = true, IsVisible = true, HasConsent = true });
         db.MemberRelationships.Add(new() { MemberId = "A", OtherMemberId = "BLOCKED", ContextId = "event", IsBlocked = true });
         await db.SaveChangesAsync();
-        await Save(intentService, "A", "a-want", "WANT", "cold-chain pharmaceutical storage", "storage", expiry);
-        await Save(intentService, "A", "a-offer", "OFFER", "healthcare distribution", "distribution", expiry);
-        await Save(intentService, "B", "b-offer", "OFFER", "temperature controlled healthcare warehouse", "storage", expiry);
-        await Save(intentService, "B", "b-want", "WANT", "pharmaceutical distributor", "distribution", expiry);
-        await Save(intentService, "BLOCKED", "blocked-offer", "OFFER", "cold-chain pharmaceutical storage", "storage", expiry);
+        await Save(intentService, "A", "a-want", "WANT", "Cold-chain pharmaceutical storage for regional healthcare clients", "storage", expiry);
+        await Save(intentService, "A", "a-offer", "OFFER", "Healthcare distribution for regional pharmaceutical businesses", "distribution", expiry);
+        await Save(intentService, "B", "b-offer", "OFFER", "Temperature controlled healthcare warehouse for pharmaceutical clients", "storage", expiry);
+        await Save(intentService, "B", "b-want", "WANT", "Pharmaceutical distributor serving regional healthcare businesses", "distribution", expiry);
+        await Save(intentService, "BLOCKED", "blocked-offer", "OFFER", "Cold-chain pharmaceutical storage for regional healthcare clients", "storage", expiry);
 
         var service = new MatchingService(new CandidateRepository(db), new MatchRequestRepository(db), new MatchResultRepository(db), new RankingConfigRepository(db), normalizer, new ThrowingEmbeddingProvider(), new ReciprocalScorer(), new MatchRanker(new ExplanationGenerator()));
         var result = await service.SearchAsync("A", new MatchSearchRequest("req-1", "a-want", "event", 7), default);
@@ -67,6 +67,40 @@ public sealed class MatchingIntegrationTests
     }
 
     [Fact]
+    public async Task Legacy_general_intent_can_stop_sharing_but_cannot_extend_without_valid_text()
+    {
+        var options = new DbContextOptionsBuilder<NlpDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new NlpDbContext(options);
+        var provider = new FakeEmbeddingProvider();
+        var normalizer = new TextNormalizer(new PiiChecker());
+        var repository = new IntentRepository(db);
+        var service = new IntentService(repository, normalizer, new InlineIntentProcessingDispatcher(provider, repository));
+        var expiry = DateTimeOffset.UtcNow.AddDays(7);
+        const string text = "Meet manufacturers";
+        var normalized = normalizer.Normalize(text);
+        var now = DateTimeOffset.UtcNow;
+        db.Intents.Add(new()
+        {
+            IntentId = "legacy-general", MemberId = "A", ContextId = "GENERAL", IntentType = "WANT",
+            OriginalText = text, NormalizedText = normalized.Value, NormalizedHash = normalized.Hash,
+            Status = "MATCH_READY", ExpiresAt = expiry, CreatedAt = now, UpdatedAt = now
+        });
+        await db.SaveChangesAsync();
+        var existing = await service.GetAsync("A", "legacy-general", default);
+        Assert.NotNull(existing);
+        var request = new IntentUpsertRequest("legacy-general", "GENERAL", "WANT", text, expiry.AddDays(1));
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => service.SaveAsync("A", request, existing.ETag, default));
+        Assert.Equal("WANT_TEXT_LENGTH_INVALID", error.Message);
+
+        var shorter = now.AddMinutes(1);
+        await service.SaveAsync("A", request with { ExpiresAt = shorter }, existing.ETag, default);
+        var stopped = await service.GetAsync("A", "legacy-general", default);
+        Assert.NotNull(stopped);
+        Assert.Equal(text, stopped.OriginalText);
+        Assert.Equal(shorter, stopped.ExpiresAt);
+    }
+
+    [Fact]
     public async Task Requester_lookup_uses_exact_requested_want_and_rejects_offer_id()
     {
         var options = new DbContextOptionsBuilder<NlpDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
@@ -75,9 +109,9 @@ public sealed class MatchingIntegrationTests
         var repository = new IntentRepository(db);
         var service = new IntentService(repository, new TextNormalizer(new PiiChecker()), new InlineIntentProcessingDispatcher(provider, repository));
         var expiry = DateTimeOffset.UtcNow.AddDays(10);
-        await Save(service, "A", "wanted", "WANT", "cold-chain storage", "storage", expiry);
-        await Save(service, "A", "newer", "WANT", "website design", "marketing", expiry);
-        await Save(service, "A", "offer", "OFFER", "distribution", "distribution", expiry);
+        await Save(service, "A", "wanted", "WANT", "Cold-chain storage for pharmaceutical products and healthcare clients", "storage", expiry);
+        await Save(service, "A", "newer", "WANT", "Website design for small businesses seeking digital marketing", "marketing", expiry);
+        await Save(service, "A", "offer", "OFFER", "Distribution services for regional pharmaceutical businesses", "distribution", expiry);
 
         var candidates = new CandidateRepository(db);
         var selected = await candidates.GetRequesterIntentsAsync("A", "wanted", "event", default);

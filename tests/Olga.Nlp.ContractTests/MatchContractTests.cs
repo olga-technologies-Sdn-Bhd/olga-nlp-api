@@ -10,12 +10,56 @@ public sealed class MatchContractTests : IClassFixture<WebApplicationFactory<Pro
     private readonly HttpClient client;
     public MatchContractTests(WebApplicationFactory<Program> factory) => client = factory.CreateClient();
 
+    [Theory]
+    [InlineData(49, 50, "OFFER_TEXT_LENGTH_INVALID")]
+    [InlineData(1001, 50, "OFFER_TEXT_LENGTH_INVALID")]
+    [InlineData(50, 49, "WANT_TEXT_LENGTH_INVALID")]
+    [InlineData(50, 1001, "WANT_TEXT_LENGTH_INVALID")]
+    [InlineData(50, 1000, null)]
+    [InlineData(1000, 50, null)]
+    public async Task Primary_intent_preview_enforces_both_text_boundaries(int offerLength, int wantLength, string? errorCode)
+    {
+        var offer = "  " + new string('o', offerLength) + "  ";
+        var want = "  " + new string('w', wantLength) + "  ";
+        using var response = await client.PostAsync("/v1/primary-intents/preview",
+            JsonContent.Create(new PrimaryIntentPreviewRequest(offer, want, ["logistics"]), options: Json));
+
+        if (errorCode is null)
+        {
+            response.EnsureSuccessStatusCode();
+            return;
+        }
+
+        Assert.Equal(System.Net.HttpStatusCode.BadRequest, response.StatusCode);
+        using var body = System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
+        Assert.Equal(errorCode, body.RootElement.GetProperty("code").GetString());
+    }
+
+    [Theory]
+    [InlineData("WANT", "WANT_TEXT_LENGTH_INVALID")]
+    [InlineData("OFFER", "OFFER_TEXT_LENGTH_INVALID")]
+    public async Task Standalone_intent_write_rejects_whitespace_padding(string type, string errorCode)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/v1/intents")
+        {
+            Content = JsonContent.Create(new IntentUpsertRequest(
+                Guid.NewGuid().ToString(), "event-001", type, "Meet" + new string(' ', 100) + "founders",
+                DateTimeOffset.UtcNow.AddDays(1)), options: Json)
+        };
+        request.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString());
+
+        using var response = await client.SendAsync(request);
+        Assert.Equal(System.Net.HttpStatusCode.BadRequest, response.StatusCode);
+        using var body = System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
+        Assert.Equal(errorCode, body.RootElement.GetProperty("code").GetString());
+    }
+
     [Fact]
     public async Task Venture_intent_revision_reuses_the_component_ids_and_replays_the_save()
     {
-        const string want = "Find distribution partners";
-        const string originalOffer = "Provide local distribution";
-        const string updatedOffer = "Provide cold-chain distribution";
+        const string want = "Find distribution partners serving regional healthcare businesses";
+        const string originalOffer = "Provide local distribution services to healthcare businesses";
+        const string updatedOffer = "Provide cold-chain distribution services to healthcare businesses";
         var preview = await PreviewAsync(originalOffer);
         var first = new VentureIntentSetUpsertRequest("contract-intent-set-1", "contract-venture", "contract-offer", "contract-want",
             originalOffer, want, DateTimeOffset.UtcNow.AddDays(7),

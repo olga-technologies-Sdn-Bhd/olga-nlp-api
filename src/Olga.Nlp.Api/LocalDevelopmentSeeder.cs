@@ -28,9 +28,9 @@ public static class LocalDevelopmentSeeder
         await Save(intents, "A123", "a-want", "WANT", "Need cold-chain storage for pharmaceutical products", "cold-chain storage", "pharmaceutical", "Selangor", expiry, ct);
         await Save(intents, "A123", "a-offer", "OFFER", "Healthcare distribution and pharmaceutical transport", "distribution", "pharmaceutical", "Selangor", expiry, ct);
         await Save(intents, "B456", "b-offer", "OFFER", "Temperature-controlled warehouse for healthcare clients", "cold-chain storage", "pharmaceutical", "Selangor", expiry, ct);
-        await Save(intents, "B456", "b-want", "WANT", "Looking for a pharmaceutical distribution partner", "distribution", "pharmaceutical", "Selangor", expiry, ct);
-        await Save(intents, "C789", "c-offer", "OFFER", "Digital marketing and website design services", "marketing", "technology", "Kuala Lumpur", expiry, ct);
-        await Save(intents, "D111", "d-offer", "OFFER", "Cold-chain pharmaceutical warehouse", "cold-chain storage", "pharmaceutical", "Selangor", expiry, ct);
+        await Save(intents, "B456", "b-want", "WANT", "Looking for a pharmaceutical distribution partner serving healthcare clients", "distribution", "pharmaceutical", "Selangor", expiry, ct);
+        await Save(intents, "C789", "c-offer", "OFFER", "Digital marketing and website design services for local businesses", "marketing", "technology", "Kuala Lumpur", expiry, ct);
+        await Save(intents, "D111", "d-offer", "OFFER", "Cold-chain pharmaceutical warehouse for healthcare clients", "cold-chain storage", "pharmaceutical", "Selangor", expiry, ct);
     }
 
     private static Task<IntentResponse> Save(IIntentService service, string memberId, string intentId, string type, string text, string category, string industry, string geography, DateTimeOffset expiry, CancellationToken ct) => service.SaveAsync(memberId, new IntentUpsertRequest(intentId, "event-001", type, text, expiry, category, industry, geography), null, ct);
