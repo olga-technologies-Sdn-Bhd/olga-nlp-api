@@ -1,10 +1,31 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Olga.Nlp.Contracts;
 using Olga.Nlp.Domain;
 
 namespace Olga.Nlp.Application;
+
+internal static class IntentTextPolicy
+{
+    private const int MinimumLength = 50;
+    private const int MaximumLength = 1000;
+    private const int MaximumOriginalLength = 4000;
+
+    public static bool HasValidLength(string? text)
+    {
+        if (text is null || text.Length > MaximumOriginalLength) return false;
+        var length = Regex.Replace(text.Trim(), @"\s+", " ").Length;
+        return length is >= MinimumLength and <= MaximumLength;
+    }
+
+    public static void Validate(string? text, IntentType type)
+    {
+        if (!HasValidLength(text))
+            throw new ArgumentException(type == IntentType.Offer ? "OFFER_TEXT_LENGTH_INVALID" : "WANT_TEXT_LENGTH_INVALID");
+    }
+}
 
 public sealed class IntentService(IIntentRepository intents, ITextNormalizer normalizer, IIntentProcessingDispatcher dispatcher) : IIntentService
 {
@@ -18,6 +39,19 @@ public sealed class IntentService(IIntentRepository intents, ITextNormalizer nor
             string.IsNullOrWhiteSpace(request.ContextId)) throw new ArgumentException("INTENT_IDENTITY_INVALID");
         if (request.ExpiresAt <= DateTimeOffset.UtcNow) throw new ArgumentException("INTENT_EXPIRY_INVALID");
 
+        if (!IntentTextPolicy.HasValidLength(request.Text))
+        {
+            // Existing general intents can be shortened to stop sharing even if
+            // their original text was saved before the new length policy.
+            var current = bindIntent is null && request.ContextId == "GENERAL" && !string.IsNullOrWhiteSpace(expectedETag)
+                ? await intents.GetAsync(memberId, request.IntentId, ct)
+                : null;
+            if (current is null || current.ContextId != request.ContextId || current.Type != type
+                || current.OriginalText != request.Text || request.ExpiresAt >= current.ExpiresAt
+                || current.Category != request.Category || current.Industry != request.Industry
+                || current.Geography != request.Geography || current.LanguageCode != (request.Language ?? "en"))
+                IntentTextPolicy.Validate(request.Text, type);
+        }
         var normalized = normalizer.Normalize(request.Text, request.Language);
         var now = DateTimeOffset.UtcNow;
         var pending = new Intent(
@@ -72,9 +106,9 @@ public sealed class VentureIntentSetService(IVentureIntentSetRepository sets, II
 
     public PrimaryIntentPreviewResponse Preview(PrimaryIntentPreviewRequest request)
     {
-        if (string.IsNullOrWhiteSpace(request.OfferText) || string.IsNullOrWhiteSpace(request.WantText)
-            || request.OfferText.Length>4000 || request.WantText.Length>4000 || request.Tags is null)
-            throw new ArgumentException("PRIMARY_INTENT_TEXT_REQUIRED");
+        IntentTextPolicy.Validate(request.OfferText, IntentType.Offer);
+        IntentTextPolicy.Validate(request.WantText, IntentType.Want);
+        if (request.Tags is null) throw new ArgumentException("PRIMARY_INTENT_TAGS_INVALID");
         var canonicalTags = CanonicalTags(request.Tags);
         var fingerprint = Fingerprint(canonicalTags);
         return new(canonicalTags, fingerprint, DateTimeOffset.UtcNow,
@@ -85,11 +119,11 @@ public sealed class VentureIntentSetService(IVentureIntentSetRepository sets, II
     {
         if (string.IsNullOrWhiteSpace(request.IntentSetId) || request.IntentSetId.Length > 64
             || string.IsNullOrWhiteSpace(request.VentureId) || request.VentureId.Length > 64
-            || string.IsNullOrWhiteSpace(request.OfferText) || request.OfferText.Length>4000
-            || string.IsNullOrWhiteSpace(request.WantText) || request.WantText.Length>4000
             || request.OfferIntentId == request.WantIntentId || request.ExpiresAt <= DateTimeOffset.UtcNow
             || request.StructuredIntent.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
             throw new ArgumentException("VENTURE_INTENT_SET_INVALID");
+        IntentTextPolicy.Validate(request.OfferText, IntentType.Offer);
+        IntentTextPolicy.Validate(request.WantText, IntentType.Want);
         var canonicalTags = CanonicalTags(request.Tags ?? []);
         var fingerprint = Fingerprint(canonicalTags);
         if (!string.Equals(request.TagFingerprint, fingerprint, StringComparison.Ordinal)

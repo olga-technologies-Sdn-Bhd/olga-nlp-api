@@ -31,13 +31,13 @@ dotnet test Olga.Nlp.sln
 dotnet run --project src/Olga.Nlp.Api
 ```
 
-Create or replace an intent. An existing intent requires the `If-Match` value returned by `GET /v1/intents/{id}`.
+Create or replace an intent. Both WANT and OFFER require 50–1,000 characters after trimming and collapsing whitespace. The same rule applies independently to both fields in primary-intent preview and venture-intent-set save. Invalid lengths return HTTP 400 with `WANT_TEXT_LENGTH_INVALID` or `OFFER_TEXT_LENGTH_INVALID`. Original text storage remains capped at 4,000 characters. A versioned update that only shortens the expiry of an existing GENERAL intent may retain its original legacy text so that members can stop sharing. An existing intent requires the `If-Match` value returned by `GET /v1/intents/{id}`.
 
 ```powershell
 curl.exe -X POST http://localhost:5000/v1/intents `
   -H "Content-Type: application/json" `
   -H "X-Member-Id: A123" `
-  -d '{"intent_id":"new-want","context_id":"event-001","intent_type":"WANT","text":"Need cold-chain storage","expires_at":"2030-01-01T00:00:00Z","category":"cold-chain storage","industry":"pharmaceutical","geography":"Selangor","language":"en"}'
+  -d '{"intent_id":"new-want","context_id":"event-001","intent_type":"WANT","text":"Need cold-chain storage for pharmaceutical products in Selangor","expires_at":"2030-01-01T00:00:00Z","category":"cold-chain storage","industry":"pharmaceutical","geography":"Selangor","language":"en"}'
 ```
 
 Create an idempotent match request:
