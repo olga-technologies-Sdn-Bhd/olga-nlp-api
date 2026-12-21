@@ -25,9 +25,11 @@ public sealed record Intent(
     bool ContainsPii = false,
     DateTimeOffset CreatedAt = default,
     DateTimeOffset UpdatedAt = default,
-    string ETag = "");
+    string ETag = "",
+    string? OfferingId = null,
+    string? BuyerIndustries = null);
 
-public sealed record MemberIntents(string MemberId, Intent? Offer, Intent? Want);
+public sealed record MemberIntents(string MemberId, Intent? Offer, Intent? Want, IReadOnlyList<Intent>? Offerings = null);
 public sealed record Candidate(string MemberId, Intent Offer, Intent? Want, double CategoryCompatibility, double IndustryCompatibility, double GeographyCompatibility, double Freshness);
 public sealed record NormalizedText(string Original, string Value, string Language, string Hash, bool ContainsPii);
 public sealed record PairScore(double Forward, double? Reverse, double Reciprocal, double Semantic);

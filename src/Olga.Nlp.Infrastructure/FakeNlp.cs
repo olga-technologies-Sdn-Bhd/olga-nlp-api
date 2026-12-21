@@ -84,6 +84,7 @@ public sealed class ExplanationGenerator : IExplanationGenerator
     public (IReadOnlyList<string> Codes, string Text) Explain(MemberIntents requester, Candidate candidate, PairScore score)
     {
         var codes = new List<string>();
+        if (candidate.Offer.OfferingId is not null) codes.Add("OFFERING_MATCH");
         if (candidate.CategoryCompatibility > 0) codes.Add("CATEGORY_COMPLEMENT");
         if (candidate.IndustryCompatibility > 0) codes.Add("INDUSTRY_MATCH");
         if (candidate.GeographyCompatibility > 0) codes.Add("GEOGRAPHY_MATCH");
@@ -104,7 +105,9 @@ public sealed class MatchRanker(IExplanationGenerator explanations) : IMatchRank
             var score = Math.Clamp(config.SemanticWeight * x.Score.Semantic + config.CategoryWeight * x.Candidate.CategoryCompatibility + config.IndustryWeight * x.Candidate.IndustryCompatibility + config.GeographyWeight * x.Candidate.GeographyCompatibility + config.FreshnessWeight * x.Candidate.Freshness, 0, 1);
             var explanation = explanations.Explain(requester, x.Candidate, x.Score);
             return new RankedMatch(x.Candidate.MemberId, score, score >= .75 ? "STRONG_MATCH" : "PLAUSIBLE_MATCH", explanation.Codes, explanation.Text, x.Score.Semantic, x.Score.Reverse is null ? null : x.Score.Reciprocal);
-        }).Where(x => x.Score >= config.Threshold && x.ReasonCodes.Count > 0).OrderByDescending(x => x.Score).Take(limit).ToArray();
+        }).Where(x => x.Score >= config.Threshold && x.ReasonCodes.Count > 0)
+            .GroupBy(x => x.MemberId).Select(group => group.OrderByDescending(x => x.Score).First())
+            .OrderByDescending(x => x.Score).ThenBy(x => x.MemberId, StringComparer.Ordinal).Take(limit).ToArray();
 
         return ranked.Select((match, index) => match with { Rank = index + 1 }).ToArray();
     }

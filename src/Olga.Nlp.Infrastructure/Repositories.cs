@@ -48,6 +48,8 @@ public sealed class IntentRepository(NlpDbContext db) : IIntentRepository
         row.UpdatedAt = DateTimeOffset.UtcNow;
         row.PreprocessingVersion = intent.PreprocessingVersion;
         row.Category = intent.Category;
+        row.OfferingId = intent.OfferingId;
+        row.BuyerIndustries = intent.BuyerIndustries;
         row.Industry = intent.Industry;
         row.Geography = intent.Geography;
 
@@ -108,7 +110,7 @@ public sealed class IntentRepository(NlpDbContext db) : IIntentRepository
         row.OriginalText, row.NormalizedText, row.ExpiresAt, ParseStatus(row.Status),
         embedding is null ? null : EmbeddingBinary.Deserialize(embedding.Embedding), embedding?.ModelVersion,
         row.PreprocessingVersion, row.Category, row.Industry, row.Geography, row.NormalizedHash,
-        row.LanguageCode, row.ContainsPii, row.CreatedAt, row.UpdatedAt, CreateETag(row));
+        row.LanguageCode, row.ContainsPii, row.CreatedAt, row.UpdatedAt, CreateETag(row), row.OfferingId, row.BuyerIndustries);
 
     private static IntentStatus ParseStatus(string status) => status switch
     {
@@ -209,7 +211,9 @@ public sealed class CandidateRepository(NlpDbContext db) : ICandidateRepository
         if (requestedWant is null) return null;
         var mapped = await MapMemberAsync(memberId, rows, requestedWant.IntentId, null, ct);
         if (mapped?.Want is null) return null;
-        return mapped.Offer?.ModelVersion == mapped.Want.ModelVersion ? mapped : mapped with { Offer = null };
+        var modelVersion = mapped.Want.ModelVersion;
+        var offers = mapped.Offerings?.Where(offer => offer.ModelVersion == modelVersion).ToArray() ?? [];
+        return mapped with { Offer = offers.FirstOrDefault(), Offerings = offers };
     }
 
     public async Task<IReadOnlyList<Candidate>> GetEligibleCandidatesAsync(string requesterId, string contextId, string modelVersion, int maxRows, CancellationToken ct)
@@ -247,14 +251,23 @@ public sealed class CandidateRepository(NlpDbContext db) : ICandidateRepository
         foreach (var group in rows.GroupBy(x => x.MemberId))
         {
             var member = await MapMemberAsync(group.Key, group.ToList(), null, modelVersion, ct);
-            if (member?.Offer is null || suppressedIntentIds.Contains(member.Offer.IntentId)) continue;
-            candidates.Add(new Candidate(
-                group.Key, member.Offer, member.Want,
-                Compatible(requester.Want.Category, member.Offer.Category),
-                Compatible(requester.Want.Industry, member.Offer.Industry),
-                Compatible(requester.Want.Geography, member.Offer.Geography),
-                Freshness(group.Max(x => x.UpdatedAt))));
-            if (candidates.Count >= maxRows) break;
+            var offers = group.Where(row => row.IntentType == "OFFER" && !suppressedIntentIds.Contains(row.IntentId)).ToArray();
+            if (offers.Any(row => row.OfferingId is not null)) offers = offers.Where(row => row.OfferingId is not null).ToArray();
+            else offers = offers.OrderByDescending(row => row.UpdatedAt).Take(1).ToArray();
+            var offerIds = offers.Select(row => row.IntentId).ToArray();
+            var embeddings = await db.Embeddings.AsNoTracking()
+                .Where(row => offerIds.Contains(row.IntentId) && row.ModelVersion == modelVersion && row.Status == "ACTIVE").ToListAsync(ct);
+            foreach (var row in offers)
+            {
+                var embedding = embeddings.FirstOrDefault(value => value.IntentId == row.IntentId && value.NormalizedHash == row.NormalizedHash);
+                if (embedding is null) continue;
+                var offer = IntentRepository.Map(row, embedding);
+                candidates.Add(new Candidate(group.Key, offer, member?.Want,
+                    Compatible(requester.Want.Category, offer.Category),
+                    Compatible(requester.Want.Industry, offer.Industry),
+                    Compatible(requester.Want.Geography, offer.Geography), Freshness(offer.UpdatedAt)));
+                if (candidates.Count >= maxRows) return candidates;
+            }
         }
         return candidates;
     }
@@ -285,16 +298,31 @@ public sealed class CandidateRepository(NlpDbContext db) : ICandidateRepository
             var wantEmbedding = await db.Embeddings.AsNoTracking().SingleAsync(x => x.IntentId == requestedIntentId && x.ModelVersion == projectedWant.ModelVersion && x.Status == "ACTIVE" && x.NormalizedHash == wantRow.NormalizedHash, ct);
             var want = IntentRepository.Map(wantRow, wantEmbedding);
 
-            var offerRow = await db.Intents.AsNoTracking()
-                .Where(x => x.MemberId == memberId && x.ContextId == contextId && x.IntentType == "OFFER" && x.Status == "MATCH_READY" && x.ExpiresAt > DateTimeOffset.UtcNow)
-                .OrderByDescending(x => x.UpdatedAt).FirstOrDefaultAsync(ct);
-            Intent? offer = null;
-            if (offerRow is not null)
+            var ids = new List<string>();
+            await using (var offerCommand = new NpgsqlCommand("""
+                SELECT i.intent_id FROM nlp.nlp_intent i
+                JOIN nlp.vw_profile_offer_eligibility eligible ON eligible.intent_id = i.intent_id
+                WHERE i.member_id = @p_member_id AND i.context_id = @p_context_id
+                  AND i.status = 'MATCH_READY' AND i.expires_at > CURRENT_TIMESTAMP
+                ORDER BY i.updated_at DESC, i.intent_id
+                LIMIT 20
+                """, connection))
             {
-                var embedding = await db.Embeddings.AsNoTracking().Where(x => x.IntentId == offerRow.IntentId && x.ModelVersion == want.ModelVersion && x.Status == "ACTIVE" && x.NormalizedHash == offerRow.NormalizedHash).FirstOrDefaultAsync(ct);
-                if (embedding is not null) offer = IntentRepository.Map(offerRow, embedding);
+                AddVarchar(offerCommand, "p_member_id", memberId);
+                AddVarchar(offerCommand, "p_context_id", contextId);
+                await using var offerReader = await offerCommand.ExecuteReaderAsync(ct);
+                while (await offerReader.ReadAsync(ct)) ids.Add(offerReader.GetString(0));
             }
-            return new MemberIntents(memberId, offer, want);
+            var offerRows = await db.Intents.AsNoTracking().Where(x => ids.Contains(x.IntentId)).ToArrayAsync(ct);
+            var offerEmbeddings = await db.Embeddings.AsNoTracking()
+                .Where(x => ids.Contains(x.IntentId) && x.ModelVersion == want.ModelVersion && x.Status == "ACTIVE").ToArrayAsync(ct);
+            var offers = offerRows.Select(row =>
+            {
+                var embedding = offerEmbeddings.FirstOrDefault(x => x.IntentId == row.IntentId && x.NormalizedHash == row.NormalizedHash);
+                return embedding is null ? null : IntentRepository.Map(row, embedding);
+            }).OfType<Intent>().ToArray();
+            if (offers.All(offer => offer.OfferingId is null)) offers = offers.OrderByDescending(offer => offer.UpdatedAt).Take(1).ToArray();
+            return new MemberIntents(memberId, offers.FirstOrDefault(), want, offers);
         }
         finally { if (shouldClose) await connection.CloseAsync(); }
     }
@@ -321,6 +349,10 @@ public sealed class CandidateRepository(NlpDbContext db) : ICandidateRepository
         finally { if (shouldClose) await connection.CloseAsync(); }
 
         if (offers.Count == 0) return [];
+        var offeredIntentIds = offers.Select(x => x.IntentId).ToArray();
+        var offeringIds = await db.Intents.AsNoTracking().Where(x => offeredIntentIds.Contains(x.IntentId))
+            .ToDictionaryAsync(x => x.IntentId, x => x.OfferingId, ct);
+        offers = offers.Select(offer => offer with { OfferingId = offeringIds.GetValueOrDefault(offer.IntentId) }).ToList();
         var requesterWant = await db.Intents.AsNoTracking()
             .Where(x => x.MemberId == requesterId && x.ContextId == contextId && x.IntentType == "WANT" && x.Status == "MATCH_READY" && x.ExpiresAt > DateTimeOffset.UtcNow)
             .OrderByDescending(x => x.UpdatedAt).FirstAsync(ct);
@@ -380,13 +412,21 @@ public sealed class CandidateRepository(NlpDbContext db) : ICandidateRepository
         {
             var matchingRows = rows.Where(x => x.IntentType == type);
             if (type == "WANT" && requestedWantIntentId is not null) matchingRows = matchingRows.Where(x => x.IntentId == requestedWantIntentId);
-            var row = matchingRows.OrderByDescending(x => x.UpdatedAt).FirstOrDefault();
+            var row = matchingRows.OrderBy(x => x.OfferingId != null).ThenByDescending(x => x.UpdatedAt).FirstOrDefault();
             if (row is null) return null;
             var embedding = embeddings.FirstOrDefault(x => x.IntentId == row.IntentId);
             return embedding is null ? null : IntentRepository.Map(row, embedding);
         }
 
-        return new MemberIntents(memberId, Map("OFFER"), Map("WANT"));
+        var offerRows = rows.Where(row => row.IntentType == "OFFER").ToArray();
+        if (offerRows.Any(row => row.OfferingId is not null)) offerRows = offerRows.Where(row => row.OfferingId is not null).ToArray();
+        else offerRows = offerRows.OrderByDescending(row => row.UpdatedAt).Take(1).ToArray();
+        var offers = offerRows.Select(row =>
+        {
+            var embedding = embeddings.FirstOrDefault(x => x.IntentId == row.IntentId && x.NormalizedHash == row.NormalizedHash);
+            return embedding is null ? null : IntentRepository.Map(row, embedding);
+        }).OfType<Intent>().ToArray();
+        return new MemberIntents(memberId, offers.FirstOrDefault(), Map("WANT"), offers);
     }
 
     private static double Compatible(string? left, string? right) => !string.IsNullOrWhiteSpace(left) && string.Equals(left, right, StringComparison.OrdinalIgnoreCase) ? 1 : 0;
