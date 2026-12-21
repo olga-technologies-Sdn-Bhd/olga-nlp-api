@@ -38,6 +38,8 @@ public sealed class IntentService(IIntentRepository intents, ITextNormalizer nor
         if (string.IsNullOrWhiteSpace(request.IntentId) || request.IntentId.Length > 64 ||
             string.IsNullOrWhiteSpace(request.ContextId)) throw new ArgumentException("INTENT_IDENTITY_INVALID");
         if (request.ExpiresAt <= DateTimeOffset.UtcNow) throw new ArgumentException("INTENT_EXPIRY_INVALID");
+        if (request.OfferingId is { } offeringId && (type != IntentType.Offer || string.IsNullOrWhiteSpace(offeringId) || offeringId.Length > 64))
+            throw new ArgumentException("OFFERING_ID_INVALID");
 
         if (!IntentTextPolicy.HasValidLength(request.Text))
         {
@@ -52,13 +54,20 @@ public sealed class IntentService(IIntentRepository intents, ITextNormalizer nor
                 || current.Geography != request.Geography || current.LanguageCode != (request.Language ?? "en"))
                 IntentTextPolicy.Validate(request.Text, type);
         }
-        var normalized = normalizer.Normalize(request.Text, request.Language);
+        if (request.BuyerIndustries is not null && (request.OfferingId is null || request.BuyerIndustries.Length > 250)) throw new ArgumentException("BUYER_INDUSTRIES_INVALID");
+        var embeddingText = request.OfferingId is null ? request.Text : string.Join("\n", new[] {
+            request.Text,
+            string.IsNullOrWhiteSpace(request.Industry) ? null : $"Industry: {request.Industry}",
+            string.IsNullOrWhiteSpace(request.BuyerIndustries) ? null : $"Customers: {request.BuyerIndustries}",
+            string.IsNullOrWhiteSpace(request.Geography) ? null : $"Market: {request.Geography}"
+        }.Where(value => value is not null));
+        var normalized = normalizer.Normalize(embeddingText, request.Language);
         var now = DateTimeOffset.UtcNow;
         var pending = new Intent(
             request.IntentId, memberId, request.ContextId, type, request.Text, normalized.Value,
             request.ExpiresAt, IntentStatus.Processing, null, null, PreprocessingVersion,
             request.Category, request.Industry, request.Geography, normalized.Hash,
-            normalized.Language, normalized.ContainsPii, now, now, string.Empty);
+            normalized.Language, normalized.ContainsPii, now, now, string.Empty, request.OfferingId, request.BuyerIndustries);
 
         await intents.UpsertProcessingAsync(pending, expectedETag, ct);
         if (bindIntent is not null) await bindIntent(ct);
@@ -84,7 +93,7 @@ public sealed class IntentService(IIntentRepository intents, ITextNormalizer nor
             value.IntentId, value.ContextId, value.Type.ToString().ToUpperInvariant(), value.OriginalText,
             value.NormalizedText, value.NormalizedHash, value.LanguageCode, value.ContainsPii,
             ToStorageStatus(value.Status), value.ExpiresAt, value.PreprocessingVersion, value.ModelVersion,
-            value.Category, value.Industry, value.Geography, value.CreatedAt, value.UpdatedAt, value.ETag);
+            value.Category, value.Industry, value.Geography, value.CreatedAt, value.UpdatedAt, value.ETag, value.OfferingId, value.BuyerIndustries);
     }
 
     private static string ToStorageStatus(IntentStatus status) => status switch
@@ -207,7 +216,7 @@ public sealed class MatchingService(
                 .Select(candidate =>
                 {
                     var candidateOffer = candidate.Offer.Embedding ?? throw new DomainNotFoundException("CANDIDATE_EMBEDDING_NOT_READY");
-                    return (candidate, scorer.Score(requesterWant, candidateOffer, candidate.Want?.Embedding, requester.Offer?.Embedding));
+                    return (candidate, scorer.ScoreBest(requester, requesterWant, candidateOffer, candidate.Want?.Embedding));
                 }).ToArray();
 
             var config = await rankingConfigs.GetActiveAsync(ct);
@@ -333,7 +342,7 @@ public sealed class LiveMatchCountService(
             {
                 var candidateOffer = candidate.Offer.Embedding
                     ?? throw new DomainNotFoundException("CANDIDATE_EMBEDDING_NOT_READY");
-                return (candidate, scorer.Score(requesterWant, candidateOffer, candidate.Want?.Embedding, requester.Offer?.Embedding));
+                return (candidate, scorer.ScoreBest(requester, requesterWant, candidateOffer, candidate.Want?.Embedding));
             })
             .ToArray();
 

@@ -12,6 +12,18 @@ public interface IIntentProcessingDispatcher
     Task<Intent?> DispatchAsync(Intent intent, CancellationToken ct);
 }
 public interface IReciprocalScorer { PairScore Score(float[] requesterWant, float[] candidateOffer, float[]? candidateWant, float[]? requesterOffer); }
+
+internal static class ReciprocalScoring
+{
+    public static PairScore ScoreBest(this IReciprocalScorer scorer, MemberIntents requester, float[] requesterWant, float[] candidateOffer, float[]? candidateWant)
+    {
+        var offerings = requester.Offerings?.Where(offer => offer.Embedding is not null).ToArray();
+        if (candidateWant is not null && offerings is { Length: > 0 })
+            return offerings.Select(offer => scorer.Score(requesterWant, candidateOffer, candidateWant, offer.Embedding))
+                .MaxBy(score => score.Semantic)!;
+        return scorer.Score(requesterWant, candidateOffer, candidateWant, requester.Offer?.Embedding);
+    }
+}
 public interface IMatchRanker { IReadOnlyList<RankedMatch> Rank(MemberIntents requester, IReadOnlyList<(Candidate Candidate, PairScore Score)> candidates, RankingConfig config, int limit); }
 public interface IExplanationGenerator { (IReadOnlyList<string> Codes, string Text) Explain(MemberIntents requester, Candidate candidate, PairScore score); }
 

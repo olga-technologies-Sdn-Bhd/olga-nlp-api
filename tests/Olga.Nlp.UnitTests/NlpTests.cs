@@ -50,5 +50,19 @@ public sealed class NlpTests
         Assert.True(ranked[0].Score >= .75);
     }
 
+    [Fact]
+    public void Multiple_offerings_return_one_best_ranked_member()
+    {
+        var requester = new MemberIntents("A", null, Intent("a-want", "A", IntentType.Want, "storage"));
+        var first = new Candidate("B", Intent("b-first", "B", IntentType.Offer, "storage") with { OfferingId = "offer_first" }, null, 1, 1, 1, 1);
+        var second = first with { Offer = Intent("b-second", "B", IntentType.Offer, "storage") with { OfferingId = "offer_second" } };
+        var other = first with { MemberId = "C", Offer = Intent("c-offer", "C", IntentType.Offer, "storage") };
+        var ranked = new MatchRanker(new ExplanationGenerator()).Rank(requester,
+            [(first, new PairScore(.9, null, .9, .9)), (second, new PairScore(.8, null, .8, .8)), (other, new PairScore(.7, null, .7, .7))],
+            new RankingConfig("ranking-test"), 2);
+        Assert.Equal(new[] { "B", "C" }, ranked.Select(result => result.MemberId));
+        Assert.Contains("OFFERING_MATCH", ranked[0].ReasonCodes);
+    }
+
     private static Intent Intent(string id, string member, IntentType type, string category) => new(id, member, "event", type, category, category, DateTimeOffset.UtcNow.AddDays(1), IntentStatus.MatchReady, [1, 0], "fake-v1", "normalizer-v1", category, "pharma", "Selangor");
 }

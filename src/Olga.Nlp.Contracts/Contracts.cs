@@ -47,7 +47,9 @@ public sealed record IntentUpsertRequest(
     string? Category = null,
     string? Industry = null,
     string? Geography = null,
-    string? Language = null);
+    string? Language = null,
+    string? OfferingId = null,
+    string? BuyerIndustries = null);
 
 public sealed record VentureIntentSetUpsertRequest(
     string IntentSetId,
@@ -120,7 +122,9 @@ public sealed record IntentDetailResponse(
     string? Geography,
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
-    string ETag);
+    string ETag,
+    string? OfferingId = null,
+    string? BuyerIndustries = null);
 
 public sealed record MatchRequestStatusResponse(
     string RequestId,

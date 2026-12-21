@@ -52,6 +52,8 @@ public sealed class NlpDbContext(DbContextOptions<NlpDbContext> options) : DbCon
             e.Property(x => x.ContainsPii).HasDefaultValue(false);
             e.Property(x => x.Status).HasMaxLength(32).HasDefaultValue("PROCESSING");
             e.Property(x => x.Category).HasMaxLength(128);
+            e.Property(x => x.OfferingId).HasMaxLength(64);
+            e.Property(x => x.BuyerIndustries).HasMaxLength(250);
             e.Property(x => x.Industry).HasMaxLength(128);
             e.Property(x => x.Geography).HasMaxLength(128);
             e.Property(x => x.PreprocessingVersion).HasMaxLength(128);
@@ -344,6 +346,8 @@ public sealed class NlpIntentRow
     public bool ContainsPii { get; set; }
     public string Status { get; set; } = "PROCESSING";
     public string? Category { get; set; }
+    public string? OfferingId { get; set; }
+    public string? BuyerIndustries { get; set; }
     public string? Industry { get; set; }
     public string? Geography { get; set; }
     public DateTimeOffset ExpiresAt { get; set; }
