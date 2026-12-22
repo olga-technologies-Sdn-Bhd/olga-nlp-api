@@ -10,6 +10,7 @@ namespace Olga.Nlp.Infrastructure;
 public sealed class NlpDbContext(DbContextOptions<NlpDbContext> options) : DbContext(options)
 {
     public DbSet<NlpIntentRow> Intents => Set<NlpIntentRow>();
+    public DbSet<SharingStopReplayRow> SharingStopReplays => Set<SharingStopReplayRow>();
     public DbSet<NlpEmbeddingRow> Embeddings => Set<NlpEmbeddingRow>();
     public DbSet<NlpModelVersionRow> ModelVersions => Set<NlpModelVersionRow>();
     public DbSet<NlpRankingConfigRow> RankingConfigs => Set<NlpRankingConfigRow>();
@@ -47,6 +48,15 @@ public sealed class NlpDbContext(DbContextOptions<NlpDbContext> options) : DbCon
 
     protected override void OnModelCreating(ModelBuilder b)
     {
+        b.Entity<SharingStopReplayRow>(e =>
+        {
+            e.ToTable("idempotency_record", "ops");
+            e.HasKey(x => new { x.Scope, x.ActorId, x.IdempotencyKey });
+            e.Property(x => x.Scope).HasMaxLength(64);
+            e.Property(x => x.ActorId).HasMaxLength(64);
+            e.Property(x => x.IdempotencyKey).HasMaxLength(128);
+            e.Property(x => x.RequestHash).HasColumnType("character(64)").IsFixedLength();
+        });
         b.HasDefaultSchema("nlp");
         b.HasPostgresExtension("vector");
         b.Entity<NlpIntentRow>(e =>
@@ -589,4 +599,16 @@ public sealed class MemberRelationshipRow
     public string ContextId { get; set; } = "";
     public bool IsBlocked { get; set; }
     public bool IsConnected { get; set; }
+}
+
+// Uses the existing replay ledger; no schema change is required.
+public sealed class SharingStopReplayRow
+{
+    public string Scope { get; set; } = "nlp.general_sharing.stop";
+    public string ActorId { get; set; } = "";
+    public string IdempotencyKey { get; set; } = "";
+    public string RequestHash { get; set; } = new('0', 64);
+    public short StatusCode { get; set; } = 204;
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset ExpiresAt { get; set; }
 }

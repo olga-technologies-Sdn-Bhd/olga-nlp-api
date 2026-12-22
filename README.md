@@ -94,7 +94,7 @@ The count uses the same eligibility and ranking path as match search: active Liv
 
 The response includes `count`, `candidates_evaluated`, `candidate_limit_reached`, the applied options, version trace, and `calculated_at`. Evaluation is capped at 200 candidates. When `candidate_limit_reached` is `true`, treat `count` as the count within the bounded candidate set rather than an unbounded event total. Successful responses use `Cache-Control: private, no-store` and vary by member context.
 
-The development deployment uses external HTTPS ingress. Swagger is available at `https://ca-olga-nlp-api-dev.agreeableocean-8bb4ca77.malaysiawest.azurecontainerapps.io/swagger`. External ingress exposes the entire API, not only Swagger; all endpoints remain unauthenticated during the temporary MVP phase.
+The development deployment uses external HTTPS ingress. Swagger is available at `https://ca-olga-nlp-api-dev.agreeableocean-8bb4ca77.malaysiawest.azurecontainerapps.io/swagger`. External ingress exposes the entire API, not only Swagger; member operations enforce Core-issued sessions, and evaluation routes enforce workforce platform-admin access.
 
 Swagger displays each applicable client header:
 
@@ -106,7 +106,7 @@ Swagger displays each applicable client header:
 
 Errors contain `code`, `message`, and `correlation_id`; unhandled errors return the root exception message in every environment, and `Diagnostics__IncludeExceptionDetails` controls whether they also include `stack_trace`. Foreign-key failures return `RESOURCE_REFERENCE_NOT_FOUND` instead of an unhandled database error. Responses never expose vectors, raw identity subjects, member presence cells, block direction, provider payloads, or moderation detail.
 
-The current middleware requires `Idempotency-Key` consistently, but durable same-key/same-result replay is complete only for match requests and evaluation runs. Intent and feedback replay storage remains production-readiness work. The internal evaluation endpoints are reachable through the external API ingress despite their `/internal/` path and remain unauthenticated during the temporary MVP phase; workload identity and evaluator authorization are required before production use.
+Stateful operations require `Idempotency-Key`. Match requests, evaluation runs, and stopping Anywhere sharing have durable replay handling. General intent/feedback replay semantics remain separate work. Internal evaluation routes use the workforce platform-admin policy and resolve an active database admin principal.
 
 ## Match execution and feedback
 
@@ -116,13 +116,13 @@ Each returned result carries its persisted `match_result_id`, 1-based rank, sema
 
 Feedback labels are controlled: `USEFUL`, `NOT_USEFUL`, or `INAPPROPRIATE`. Corrections append a new row referencing the immediately previous feedback. They never overwrite history. Free-text feedback is length limited and rejected when contact-style PII is detected.
 
-Evaluation runs are anonymous during the initial MVP. They still read only `APPROVED` datasets and `TEST` samples, persist the exact model/ranking versions, and return aggregate metrics rather than sample text or private report locations.
+Evaluation runs require workforce platform-admin authorization. They still read only `APPROVED` datasets and `TEST` samples, persist the exact model/ranking versions, and return aggregate metrics rather than sample text or private report locations.
 
 ## Production configuration
 
 - Configure `ConnectionStrings__PostgreSql` for the PgBouncer endpoint and set `EmbeddingProcessing__Mode=Queued`.
 - Configure `AzureOpenAI__Endpoint`, `AzureOpenAI__DeploymentName`, and `AzureOpenAI__ModelVersion`; set each workload's user-assigned identity through `AzureOpenAI__ManagedIdentityClientId` or `AZURE_CLIENT_ID`. The model version must match the active `nlp.nlp_model_version` database record.
-- Restore the approved workload-identity mechanism before expanding access beyond the controlled MVP environment.
+- Require verified member sessions and workforce administration policies; use managed identity for Azure service access.
 - Keep API/worker/migration database identities separate and grant least privilege by schema/function.
 - Keep intent text, vectors, identity values, presence, provider payloads, and feedback text out of telemetry.
 - Use private endpoints, Key Vault, Application Insights/OpenTelemetry, retry/dead-letter monitoring, and the approved retention/privacy workflows.
@@ -131,3 +131,7 @@ Database DDL and migrations are intentionally maintained in the separate databas
 current deployment baseline is schema v2.6; its `nlp` tables, controlled functions, and approved
 Core projections must remain compatible with the EF mappings and parameterized Npgsql operations in
 this repository. The v2.5 and v2.6 migrations change Core profile-image and outbox state only.
+
+## Stop Anywhere sharing
+
+Authenticated members call `POST /v1/intents/stop-sharing` with an `Idempotency-Key` and no body. A 204 confirms that all of the caller’s GENERAL intents are inactive and expired, and their pending/running embedding jobs have been retired. Event and venture contexts are unchanged. Retries reuse the same key; an old replay cannot stop a later session. The existing `ops.idempotency_record` ledger is used, so no schema migration is required. Deploy this API before the mobile client that calls it.

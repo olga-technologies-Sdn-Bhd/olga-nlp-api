@@ -31,6 +31,9 @@ public sealed class IntentService(IIntentRepository intents, ITextNormalizer nor
 {
     private const string PreprocessingVersion = "normalizer-v1";
 
+    public Task StopGeneralSharingAsync(string memberId, string idempotencyKey, CancellationToken ct) =>
+        intents.StopGeneralSharingAsync(memberId, idempotencyKey, ct);
+
     public async Task<IntentResponse> SaveAsync(string memberId, IntentUpsertRequest request, string? expectedETag, CancellationToken ct,
         Func<CancellationToken, Task>? bindIntent = null)
     {
