@@ -251,6 +251,12 @@ memberV1.MapPost("/primary-intents/preview", (PrimaryIntentPreviewRequest reques
 memberV1.MapGet("/primary-intents/history", async (HttpContext context, string? cursor, int? limit, IVentureIntentSetService service, CancellationToken ct) =>
     Results.Ok(await service.ListHistoryAsync(Member(context), cursor, limit ?? 50, ct)));
 
+memberV1.MapPost("/intents/stop-sharing", async (HttpContext context, IIntentService service, CancellationToken ct) =>
+{
+    await service.StopGeneralSharingAsync(Member(context), context.Request.Headers[idempotencyKeyHeader].ToString(), ct);
+    return Results.NoContent();
+});
+
 memberV1.MapPost("/intents", async (HttpContext context, IntentUpsertRequest request, IIntentService service, CancellationToken ct) =>
 {
     var memberId = Member(context);

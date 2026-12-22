@@ -75,7 +75,7 @@ This endpoint is a personalized, read-only projection; it does not persist a mat
 
 Feedback is attached to a persisted match result owned by the authenticated requester. Labels are controlled (`USEFUL`, `NOT_USEFUL`, `INAPPROPRIATE`). Corrections append a row that references the immediately superseded feedback; history is never overwritten. Free text is bounded and rejected when contact-style PII is detected.
 
-Evaluation endpoints are anonymous during the initial MVP. Runs still use only approved datasets and TEST samples, bind exact model/ranking versions, store aggregate metrics, and emit `NlpEvaluationRunCompleted.v1` without exposing sample text or private report paths.
+Evaluation endpoints require the `NlpInternal` workforce platform-admin policy and an active database admin principal. Runs still use only approved datasets and TEST samples, bind exact model/ranking versions, store aggregate metrics, and emit `NlpEvaluationRunCompleted.v1` without exposing sample text or private report paths.
 
 ## Cross-API data flow
 
@@ -93,8 +93,8 @@ Other NLP events are `NlpIntentNormalized.v1`, `NlpIntentMatchReady.v1`, `NlpFee
 
 ## Security and operational rules
 
-- During the anonymous MVP, member context comes from optional `X-Member-Id` and otherwise uses `Mvp__DefaultMemberId`; this is not authentication. Production member identity must come from a validated `sub` claim.
-- Internal evaluation routes currently rely on internal-only ingress. Service-to-service calls require workload identity and evaluator authorization before production use.
+- Member routes require the opaque bearer session issued by Core after verified sign-in. Core and NLP validate the same session database. Missing, expired, or revoked sessions return 401; `X-Member-Id` is ignored. Admin routes use separate workforce Entra tokens, scopes, roles, and database access checks.
+- Internal evaluation routes enforce workforce platform-admin authentication and database-principal resolution; an `/internal/` path is not a network boundary.
 - Stateful POST operations require a client-generated `Idempotency-Key`; retries of one logical action reuse the key. Existing intent updates use the last returned ETag in `If-Match`. Swagger documents these headers on applicable operations.
 - The NLP runtime receives read-only access to approved Core projections and write access only to the `nlp` and permitted `ops` objects.
 - One model space and vector dimension must be used for both directions in a reciprocal comparison.
@@ -102,14 +102,14 @@ Other NLP events are `NlpIntentNormalized.v1`, `NlpIntentMatchReady.v1`, `NlpFee
 - Telemetry excludes intent text, vectors, presence, relationship direction, provider payloads, and feedback text.
 - Workers require bounded retries, leases, dead-letter monitoring, and idempotent state transitions.
 
-## PostgreSQL v2.6 integration
+## PostgreSQL integration
 
 Relational matching uses `nlp.get_requester_intent` and `nlp.get_eligible_candidates` through typed Npgsql parameters. Eligibility and suppression therefore bound the candidate set to 50–200 rows before PostgreSQL applies exact cosine distance. Match results and feedback are persisted through `nlp.save_match_results` and `nlp.save_feedback`; no ANN index is used.
 
 JSON documents map to `jsonb`, embeddings map to `vector(1536)`, and mutable configuration/model/request rows use trigger-generated `bigint row_version`. Stateful `/v1` POST operations require a bounded `Idempotency-Key`. Because the current candidate function selects the latest active requester WANT, the API fails closed when a caller asks to match an older WANT rather than selecting candidates with one embedding and ranking them with another.
 
-The database repository reaches v2.6 by applying the profile-image and Core outbox-leasing migrations after its generated v2.4 baseline. Those migrations do not change NLP tables, functions, projections, roles, or grants; NLP compatibility remains defined by the controlled interfaces above.
+Use the database repository’s ordered upgrade path, including member-session migration 024 before the matching API/client release. Do not infer the deployed schema version from this architecture document.
 
 ## Current readiness
 
-The repository currently passes 4 unit, 7 integration, and 3 contract tests. Production gaps remain: configure OIDC/JWT authentication and authorization, implement the Azure embedding provider, complete workload identity and transport publishing, and add production observability/load/failure evidence. The cross-solution assessment and release gates are in `D:\OLGA\Projects\Olga.Core\docs\SENIOR_ARCHITECT_REVIEW.md`.
+Azure embedding integration, queued workers, verified member sessions, and protected evaluation routes are implemented. Test counts and release status must come from CI for the candidate commit, not a static document. See [CI/CD](docs/CI_CD.md).

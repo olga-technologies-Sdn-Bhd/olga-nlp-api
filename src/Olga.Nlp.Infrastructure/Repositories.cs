@@ -20,6 +20,46 @@ public static class EmbeddingBinary
 
 public sealed class IntentRepository(NlpDbContext db) : IIntentRepository
 {
+    public Task StopGeneralSharingAsync(string memberId, string idempotencyKey, CancellationToken ct) =>
+        db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            if (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 128)
+                throw new ArgumentException("IDEMPOTENCY_KEY_REQUIRED");
+            db.ChangeTracker.Clear();
+            await using var transaction = db.Database.IsRelational()
+                ? await db.Database.BeginTransactionAsync(ct) : null;
+            if (transaction is not null)
+                await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({memberId}, 0))", ct);
+            if (await db.SharingStopReplays.AnyAsync(x => x.Scope == "nlp.general_sharing.stop"
+                && x.ActorId == memberId && x.IdempotencyKey == idempotencyKey, ct)) return;
+
+            var now = DateTimeOffset.UtcNow;
+            var rows = await db.Intents.Where(x => x.MemberId == memberId && x.ContextId == "GENERAL").ToListAsync(ct);
+            foreach (var row in rows)
+            {
+                row.Status = "INACTIVE";
+                if (row.ExpiresAt > now) row.ExpiresAt = now;
+                row.UpdatedAt = now;
+            }
+            var ids = rows.Select(x => x.IntentId).ToArray();
+            var jobs = await db.ProcessingJobs.Where(x => ids.Contains(x.IntentId)
+                && (x.Status == "PENDING" || x.Status == "RUNNING" || x.Status == "FAILED")).ToListAsync(ct);
+            foreach (var job in jobs)
+            {
+                job.Status = "DEAD";
+                job.ErrorCode = "SHARING_STOPPED";
+                job.LockedUntil = null;
+                job.UpdatedAt = now;
+            }
+            db.SharingStopReplays.Add(new SharingStopReplayRow
+            {
+                ActorId = memberId, IdempotencyKey = idempotencyKey,
+                CreatedAt = now, ExpiresAt = now.AddHours(24)
+            });
+            await db.SaveChangesAsync(ct);
+            if (transaction is not null) await transaction.CommitAsync(ct);
+        });
+
     public async Task UpsertProcessingAsync(Intent intent, string? expectedETag, CancellationToken ct)
     {
         var row = await db.Intents.SingleOrDefaultAsync(x => x.IntentId == intent.IntentId, ct);
@@ -69,6 +109,9 @@ public sealed class IntentRepository(NlpDbContext db) : IIntentRepository
     {
         if (db.Database.IsRelational() && embedding.Length != 1536) throw new ArgumentException("EMBEDDING_DIMENSION_MISMATCH");
         var row = await db.Intents.SingleAsync(x => x.IntentId == intentId, ct);
+        // A worker finishing after stop must not reactivate a stopped intent.
+        if (row.Status == "INACTIVE")
+            return await MapAsync(row, null, ct) ?? throw new InvalidOperationException("INTENT_MAPPING_FAILED");
         if (!string.Equals(row.NormalizedHash, normalizedHash, StringComparison.Ordinal)) throw new DomainConflictException("INTENT_CHANGED_DURING_EMBEDDING");
 
         row.NormalizedText = normalizedText;
