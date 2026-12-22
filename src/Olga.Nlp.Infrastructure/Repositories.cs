@@ -565,7 +565,7 @@ public sealed class MatchResultRepository(NlpDbContext db) : IMatchResultReposit
                 command.Parameters.Add(new NpgsqlParameter("p_request_id", NpgsqlDbType.Varchar) { Size = 64, Value = requestId });
                 command.Parameters.Add(new NpgsqlParameter("p_requester_id", NpgsqlDbType.Varchar) { Size = 64, Value = requesterId });
                 command.Parameters.Add(new NpgsqlParameter("p_results", NpgsqlDbType.Jsonb) { Value = payload });
-                await command.ExecuteNonQueryAsync(ct);
+                await command.ExecuteAuditedNonQueryAsync(ct);
             }
             finally { if (shouldClose) await connection.CloseAsync(); }
             var persisted = await db.MatchResults.AsNoTracking().Where(x => x.RequestId == requestId).OrderBy(x => x.Rank).ToListAsync(ct);

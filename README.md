@@ -36,7 +36,7 @@ Create or replace an intent. Both WANT and OFFER require 50–1,000 characters a
 ```powershell
 curl.exe -X POST http://localhost:5000/v1/intents `
   -H "Content-Type: application/json" `
-  -H "X-Member-Id: A123" `
+  -H "Authorization: Bearer <session_token>" `
   -d '{"intent_id":"new-want","context_id":"event-001","intent_type":"WANT","text":"Need cold-chain storage for pharmaceutical products in Selangor","expires_at":"2030-01-01T00:00:00Z","category":"cold-chain storage","industry":"pharmaceutical","geography":"Selangor","language":"en"}'
 ```
 
@@ -45,7 +45,7 @@ Create an idempotent match request:
 ```powershell
 curl.exe -X POST http://localhost:5000/v1/match-requests `
   -H "Content-Type: application/json" `
-  -H "X-Member-Id: A123" `
+  -H "Authorization: Bearer <session_token>" `
   -H "Idempotency-Key: req-1001" `
   -d '{"request_id":"req-1001","intent_id":"a-want","context_id":"event-001","limit":7}'
 ```
@@ -62,7 +62,7 @@ All WANT and OFFER vectors in a comparison must use the same active model versio
 
 ## API contracts
 
-All endpoints are anonymous for the initial MVP. Member-scoped endpoints use the optional `X-Member-Id` header and otherwise fall back to `Mvp__DefaultMemberId` (`A123` by default). Do not treat this selector as authentication; restore verified caller and evaluator identities before exposing sensitive data beyond the controlled MVP environment. Member IDs are limited to 64 characters and are supplied by the identity lifecycle rather than invented by clients.
+Member operations require `Authorization: Bearer <session_token>` issued by Core after verified email/phone sign-in. Core and NLP use the same session database. `X-Member-Id` is ignored. Internal evaluation routes require a workforce platform-admin token and active database admin principal.
 
 - `POST /v1/intents`
 - `GET /v1/intents/{intentId}`
@@ -85,7 +85,7 @@ Use the read-only live-count endpoint to populate event filters without creating
 
 ```http
 GET /v1/events/event-001/live-match-count?intent_id=a-want&threshold=0.70&require_reciprocal=false
-X-Member-Id: A123
+Authorization: Bearer <session_token>
 ```
 
 `intent_id` and `threshold` are required. The threshold is a score from `0` to `1`, so `0.70` means 70%; `require_reciprocal` is optional and defaults to `false`. The selected intent must be the caller's active, `MATCH_READY` WANT in the event context. IDs are limited to 64 characters.
@@ -100,7 +100,7 @@ Swagger displays each applicable client header:
 
 | Header | Applies to | Client behavior |
 | --- | --- | --- |
-| `X-Member-Id` | Intent, match-request, live-count, search, and feedback operations | Optional only because the MVP falls back to `Mvp__DefaultMemberId`; maximum 64 characters. Replace this selector with a validated JWT identity before production use. |
+| `Authorization` | Member operations | Required: `Bearer <session_token>` issued by Core. |
 | `Idempotency-Key` | Stateful `POST` operations | Required, maximum 128 characters. Generate a UUID for each new logical action and reuse it for retries. For match requests and the legacy search endpoint, it must equal `request_id`. |
 | `If-Match` | `POST /v1/intents` | Send the ETag returned by `GET /v1/intents/{intentId}` when updating an existing intent; omit it only when creating the intent. |
 
