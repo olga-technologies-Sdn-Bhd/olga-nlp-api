@@ -4,11 +4,15 @@ using Olga.Nlp.Contracts;
 
 namespace Olga.Nlp.ContractTests;
 
-public sealed class MatchContractTests : IClassFixture<WebApplicationFactory<Program>>
+public sealed class MatchContractTests : IClassFixture<ContractTestApplicationFactory>
 {
     private static readonly System.Text.Json.JsonSerializerOptions Json = new(System.Text.Json.JsonSerializerDefaults.Web) { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.SnakeCaseLower };
     private readonly HttpClient client;
-    public MatchContractTests(WebApplicationFactory<Program> factory) => client = factory.CreateClient();
+    public MatchContractTests(ContractTestApplicationFactory factory)
+    {
+        client = factory.WithMemberSession().CreateContractClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", MemberTestAuthentication.Token);
+    }
 
     [Theory]
     [InlineData(49, 50, "OFFER_TEXT_LENGTH_INVALID")]
@@ -166,17 +170,15 @@ public sealed class MatchContractTests : IClassFixture<WebApplicationFactory<Pro
     }
 
     [Fact]
-    public async Task OpenApi_describes_all_operations_as_anonymous()
+    public async Task OpenApi_describes_member_session_authentication()
     {
         using var response = await client.GetAsync("/openapi/v1.json");
         response.EnsureSuccessStatusCode();
         using var document = System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
 
-        Assert.False(
-            document.RootElement.TryGetProperty("components", out var components)
-            && components.TryGetProperty("securitySchemes", out _));
+        Assert.True(document.RootElement.GetProperty("components").GetProperty("securitySchemes").TryGetProperty("MemberSession", out _));
         var operation = document.RootElement.GetProperty("paths").GetProperty("/v1/normalize").GetProperty("post");
-        Assert.False(operation.TryGetProperty("security", out _));
+        Assert.True(operation.TryGetProperty("security", out _));
     }
 
     [Fact]
@@ -187,15 +189,15 @@ public sealed class MatchContractTests : IClassFixture<WebApplicationFactory<Pro
         using var document = System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
 
         var intentRead = Operation(document, "/v1/intents/{intentId}", "get");
-        AssertHeader(intentRead, "X-Member-Id", required: false, maxLength: 64);
+        AssertNoHeader(intentRead, "X-Member-Id");
         AssertNoHeader(intentRead, "Idempotency-Key");
 
         var liveCount = Operation(document, "/v1/events/{eventId}/live-match-count", "get");
-        AssertHeader(liveCount, "X-Member-Id", required: false, maxLength: 64);
+        AssertNoHeader(liveCount, "X-Member-Id");
         AssertNoHeader(liveCount, "Idempotency-Key");
 
         var intentWrite = Operation(document, "/v1/intents", "post");
-        AssertHeader(intentWrite, "X-Member-Id", required: false, maxLength: 64);
+        AssertNoHeader(intentWrite, "X-Member-Id");
         AssertHeader(intentWrite, "Idempotency-Key", required: true, maxLength: 128);
         AssertHeader(intentWrite, "If-Match", required: false);
 
@@ -209,16 +211,17 @@ public sealed class MatchContractTests : IClassFixture<WebApplicationFactory<Pro
     }
 
     [Fact]
-    public async Task Member_routes_reject_an_oversized_member_header()
+    public async Task Member_headers_cannot_replace_a_session()
     {
+        client.DefaultRequestHeaders.Authorization = null;
         using var request = new HttpRequestMessage(HttpMethod.Get, "/v1/intents/a-want");
         request.Headers.Add("X-Member-Id", new string('x', 65));
 
         using var response = await client.SendAsync(request);
 
-        Assert.Equal(System.Net.HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(System.Net.HttpStatusCode.Unauthorized, response.StatusCode);
         using var body = System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
-        Assert.Equal("MEMBER_ID_INVALID", body.RootElement.GetProperty("code").GetString());
+        Assert.Equal("MEMBER_AUTHENTICATION_REQUIRED", body.RootElement.GetProperty("code").GetString());
     }
 
     [Fact]
@@ -239,7 +242,7 @@ public sealed class MatchContractTests : IClassFixture<WebApplicationFactory<Pro
     }
 
     [Fact]
-    public async Task Api_is_callable_without_a_service_credential()
+    public async Task Member_session_allows_normalization()
     {
         using var response = await client.PostAsJsonAsync("/v1/normalize", new NormalizeRequest("hello", null));
         response.EnsureSuccessStatusCode();

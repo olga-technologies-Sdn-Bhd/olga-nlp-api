@@ -1,3 +1,7 @@
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Tokens;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
@@ -13,10 +17,8 @@ using Olga.Nlp.Infrastructure;
 using Pgvector.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
-const string memberIdHeader = "X-Member-Id";
 const string idempotencyKeyHeader = "Idempotency-Key";
 const string ifMatchHeader = "If-Match";
-var defaultMemberId = builder.Configuration["Mvp:DefaultMemberId"] ?? "A123";
 var includeExceptionDetails = builder.Configuration.GetValue<bool>("Diagnostics:IncludeExceptionDetails");
 builder.Services.ConfigureHttpJsonOptions(o =>
 {
@@ -29,14 +31,24 @@ builder.Services.AddOpenApi(options =>
     {
         // Resolve against the Swagger page's origin so Azure HTTPS is preserved.
         document.Servers = [new OpenApiServer { Url = "/" }];
+        document.Components ??= new OpenApiComponents();
+        document.Components.SecuritySchemes ??= new Dictionary<string, IOpenApiSecurityScheme>();
+        document.Components.SecuritySchemes["MemberSession"] = new OpenApiSecurityScheme { Type = SecuritySchemeType.Http, Scheme = "bearer", BearerFormat = "opaque" };
+        document.Components.SecuritySchemes["AdminBearer"] = new OpenApiSecurityScheme { Type = SecuritySchemeType.Http, Scheme = "bearer", BearerFormat = "JWT" };
+        foreach (var (path, item) in document.Paths)
+        {
+            if (!path.StartsWith("/v1/", StringComparison.Ordinal)) continue;
+            var scheme = path.StartsWith("/v1/internal/", StringComparison.Ordinal) ? "AdminBearer" : "MemberSession";
+            if (item.Operations is null) continue;
+            foreach (var operation in item.Operations.Values)
+                operation.Security = [new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference(scheme, document)] = [] }];
+        }
 
         return Task.CompletedTask;
     });
     options.AddOperationTransformer((operation, context, _) =>
     {
         var metadata = context.Description.ActionDescriptor.EndpointMetadata;
-        if (metadata.OfType<MemberContextMetadata>().Any())
-            AddHeaderParameter(operation, memberIdHeader, false, $"MVP caller member ID. Defaults to {defaultMemberId} when omitted.", 64);
 
         var relativePath = context.Description.RelativePath;
         if (context.Description.HttpMethod == "POST" && relativePath is not null && IsStateMutationPath(new PathString($"/{relativePath}")))
@@ -49,6 +61,34 @@ builder.Services.AddOpenApi(options =>
     });
 });
 builder.Services.AddHealthChecks();
+builder.Services.AddScoped<MemberSessionValidator>();
+builder.Services.AddScoped<IMemberSessionValidator>(sp => sp.GetRequiredService<MemberSessionValidator>());
+builder.Services.AddScoped<IAdminActorResolver>(sp => sp.GetRequiredService<MemberSessionValidator>());
+var adminIssuer = builder.Configuration["AdminAuthentication:Issuer"] ?? "";
+var adminScope = builder.Configuration["AdminAuthentication:RequiredScope"] ?? "";
+builder.Services.AddAuthentication(MemberSessionHandler.SchemeName)
+    .AddScheme<AuthenticationSchemeOptions, MemberSessionHandler>(MemberSessionHandler.SchemeName, _ => { })
+    .AddJwtBearer("AdminBearer", options =>
+    {
+        options.MapInboundClaims = false;
+        options.RequireHttpsMetadata = true;
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = true, ValidIssuer = adminIssuer,
+            ValidateAudience = true, ValidAudience = builder.Configuration["AdminAuthentication:Audience"] ?? "",
+            ValidateLifetime = true, ValidateIssuerSigningKey = true,
+            RoleClaimType = "roles", ClockSkew = TimeSpan.FromMinutes(2)
+        };
+        if (Uri.TryCreate(adminIssuer, UriKind.Absolute, out _)) options.MetadataAddress = $"{adminIssuer.TrimEnd('/')}/.well-known/openid-configuration";
+        else options.Configuration = new OpenIdConnectConfiguration();
+    });
+builder.Services.AddAuthorization(options =>
+{
+    options.AddPolicy("MemberAccess", policy => policy.AddAuthenticationSchemes(MemberSessionHandler.SchemeName).RequireAuthenticatedUser());
+    options.AddPolicy("NlpInternal", policy => policy.AddAuthenticationSchemes("AdminBearer").RequireAuthenticatedUser()
+        .RequireRole("Olga.PlatformAdmin").RequireAssertion(context => !string.IsNullOrWhiteSpace(adminScope)
+            && context.User.FindAll("scp").SelectMany(c => c.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries)).Contains(adminScope)));
+});
 builder.Services.AddHttpsRedirection(options =>
 {
     options.RedirectStatusCode = StatusCodes.Status308PermanentRedirect;
@@ -182,22 +222,38 @@ app.Use(async (context, next) =>
     }
 });
 
+app.UseAuthentication();
+app.UseAuthorization();
+app.Use(async (context, next) =>
+{
+    var actorId = context.User.Identity?.AuthenticationType == MemberSessionHandler.SchemeName
+        ? context.User.FindFirst("member_id")?.Value : null;
+    if (actorId is null && context.User.Identity?.IsAuthenticated == true)
+    {
+        var tenant = context.User.FindFirst("tid")?.Value;
+        var subject = context.User.FindFirst("oid")?.Value ?? context.User.FindFirst("sub")?.Value;
+        actorId = tenant is null || subject is null ? null : await context.RequestServices.GetRequiredService<IAdminActorResolver>().ResolveAsync(tenant, subject, context.RequestAborted);
+        if (actorId is null) { context.Response.StatusCode = 403; return; }
+    }
+    using var actor = CurrentActor.Use(actorId ?? "nlp-public");
+    await next();
+});
 app.MapOpenApi();
 app.MapGet("/", () => Results.Redirect("/swagger"));
 app.MapHealthChecks("/health");
 app.MapGet("/ready", async (NlpDbContext db, CancellationToken ct) =>
     await db.Database.CanConnectAsync(ct) ? Results.Ok(new { status = "ready" }) : Results.StatusCode(503));
 
-var memberV1 = app.MapGroup("/v1").WithMetadata(new MemberContextMetadata());
+var memberV1 = app.MapGroup("/v1").RequireAuthorization("MemberAccess").WithMetadata(new MemberContextMetadata());
 
 memberV1.MapPost("/primary-intents/preview", (PrimaryIntentPreviewRequest request, IVentureIntentSetService service) =>
     Results.Ok(service.Preview(request)));
 memberV1.MapGet("/primary-intents/history", async (HttpContext context, string? cursor, int? limit, IVentureIntentSetService service, CancellationToken ct) =>
-    Results.Ok(await service.ListHistoryAsync(Member(context, defaultMemberId), cursor, limit ?? 50, ct)));
+    Results.Ok(await service.ListHistoryAsync(Member(context), cursor, limit ?? 50, ct)));
 
 memberV1.MapPost("/intents", async (HttpContext context, IntentUpsertRequest request, IIntentService service, CancellationToken ct) =>
 {
-    var memberId = Member(context, defaultMemberId);
+    var memberId = Member(context);
     var response = await service.SaveAsync(memberId, request, context.Request.Headers.IfMatch.FirstOrDefault(), ct);
     if (!string.IsNullOrWhiteSpace(response.ETag)) context.Response.Headers.ETag = response.ETag;
     return response.Status == "PROCESSING" ? Results.Accepted($"/v1/intents/{response.IntentId}", response) : Results.Ok(response);
@@ -207,13 +263,13 @@ memberV1.MapPost("/venture-intent-sets", async (HttpContext context, VentureInte
 {
     var idempotencyKey = context.Request.Headers[idempotencyKeyHeader].ToString();
     if (!string.Equals(request.IntentSetId, idempotencyKey, StringComparison.Ordinal)) return await ErrorResult(context, 409, "IDEMPOTENCY_KEY_MISMATCH");
-    var response = await service.SaveAsync(Member(context, defaultMemberId), request, ct);
+    var response = await service.SaveAsync(Member(context), request, ct);
     return Results.Accepted($"/v1/venture-intent-sets/{response.IntentSetId}", response);
 });
 
 memberV1.MapGet("/intents/{intentId}", async (HttpContext context, string intentId, IIntentService service, CancellationToken ct) =>
 {
-    var memberId = Member(context, defaultMemberId);
+    var memberId = Member(context);
     var response = await service.GetAsync(memberId, intentId, ct);
     if (response is null) return await ErrorResult(context, 404, "INTENT_NOT_FOUND");
     context.Response.Headers.ETag = response.ETag;
@@ -222,7 +278,7 @@ memberV1.MapGet("/intents/{intentId}", async (HttpContext context, string intent
 
 memberV1.MapPost("/match-requests", async (HttpContext context, MatchSearchRequest body, IMatchingService service, CancellationToken ct) =>
 {
-    var memberId = Member(context, defaultMemberId);
+    var memberId = Member(context);
     var idempotencyKey = context.Request.Headers[idempotencyKeyHeader].FirstOrDefault();
     if (string.IsNullOrWhiteSpace(idempotencyKey)) return await ErrorResult(context, 400, "IDEMPOTENCY_KEY_REQUIRED");
     if (!string.IsNullOrWhiteSpace(body.RequestId) && !string.Equals(body.RequestId, idempotencyKey, StringComparison.Ordinal)) return await ErrorResult(context, 409, "IDEMPOTENCY_KEY_MISMATCH");
@@ -235,7 +291,7 @@ memberV1.MapPost("/match-requests", async (HttpContext context, MatchSearchReque
 // Backward-compatible synchronous endpoint. New clients should use /v1/match-requests.
 memberV1.MapPost("/matches/search", async (HttpContext context, MatchSearchRequest request, IMatchingService service, CancellationToken ct) =>
 {
-    var memberId = Member(context, defaultMemberId);
+    var memberId = Member(context);
     var idempotencyKey = context.Request.Headers[idempotencyKeyHeader].FirstOrDefault();
     if (!string.IsNullOrWhiteSpace(request.RequestId) && !string.Equals(request.RequestId, idempotencyKey, StringComparison.Ordinal)) return await ErrorResult(context, 409, "IDEMPOTENCY_KEY_MISMATCH");
     if (!ValidMatchRequest(request)) return await ErrorResult(context, 400, "MATCH_REQUEST_INVALID");
@@ -244,7 +300,7 @@ memberV1.MapPost("/matches/search", async (HttpContext context, MatchSearchReque
 
 memberV1.MapGet("/match-requests/{requestId}", async (HttpContext context, string requestId, IMatchingService service, CancellationToken ct) =>
 {
-    var memberId = Member(context, defaultMemberId);
+    var memberId = Member(context);
     var response = await service.GetAsync(memberId, requestId, ct);
     return response is null ? await ErrorResult(context, 404, "MATCH_REQUEST_NOT_FOUND") : Results.Ok(response);
 });
@@ -261,31 +317,31 @@ memberV1.MapGet("/events/{eventId}/live-match-count", async (
     if (string.IsNullOrWhiteSpace(intentId) || threshold is null)
         return await ErrorResult(context, 400, "LIVE_MATCH_COUNT_REQUEST_INVALID");
 
-    var memberId = Member(context, defaultMemberId);
+    var memberId = Member(context);
     var response = await service.CountAsync(memberId, eventId, intentId, threshold.Value, requireReciprocal ?? false, ct);
     context.Response.Headers.CacheControl = "private, no-store";
-    context.Response.Headers.Vary = memberIdHeader;
+    context.Response.Headers.Vary = "Authorization";
     return Results.Ok(response);
 });
 
 memberV1.MapPost("/matches/{matchResultId:long}/feedback", async (HttpContext context, long matchResultId, FeedbackCreateRequest request, IFeedbackService service, CancellationToken ct) =>
 {
-    var memberId = Member(context, defaultMemberId);
+    var memberId = Member(context);
     return Results.Created($"/v1/matches/{matchResultId}/feedback", await service.SaveAsync(matchResultId, memberId, request, ct));
 });
 
 memberV1.MapPost("/feedback", async (HttpContext context, FeedbackRequest request, IFeedbackService service, CancellationToken ct) =>
 {
-    var memberId = Member(context, defaultMemberId);
+    var memberId = Member(context);
     return Results.Created("/v1/feedback", await service.SaveLegacyAsync(memberId, request, ct));
 });
 
-app.MapPost("/v1/matches/score-pair", async (ScorePairRequest request, IMatchingService service, CancellationToken ct) => Results.Ok(await service.ScorePairAsync(request, ct)));
+app.MapPost("/v1/matches/score-pair", async (ScorePairRequest request, IMatchingService service, CancellationToken ct) => Results.Ok(await service.ScorePairAsync(request, ct))).RequireAuthorization("MemberAccess");
 app.MapPost("/v1/normalize", (NormalizeRequest request, ITextNormalizer normalizer) =>
 {
     var value = normalizer.Normalize(request.Text, request.Language);
     return Results.Ok(new NormalizeResponse(value.Value, value.Language, value.Hash, value.ContainsPii));
-});
+}).RequireAuthorization("MemberAccess");
 
 app.MapPost("/v1/internal/evaluation-runs", async (HttpContext context, EvaluationRunRequest request, IEvaluationService service, CancellationToken ct) =>
 {
@@ -293,13 +349,13 @@ app.MapPost("/v1/internal/evaluation-runs", async (HttpContext context, Evaluati
     if (string.IsNullOrWhiteSpace(idempotencyKey)) return await ErrorResult(context, 400, "IDEMPOTENCY_KEY_REQUIRED");
     var response = await service.RunAsync(idempotencyKey, request, ct);
     return Results.Ok(response);
-});
+}).RequireAuthorization("NlpInternal");
 
 app.MapGet("/v1/internal/evaluation-runs/{evaluationRunId}", async (HttpContext context, string evaluationRunId, IEvaluationService service, CancellationToken ct) =>
 {
     var response = await service.GetAsync(evaluationRunId, ct);
     return response is null ? await ErrorResult(context, 404, "EVALUATION_RUN_NOT_FOUND") : Results.Ok(response);
-});
+}).RequireAuthorization("NlpInternal");
 
 if (useInMemory) await LocalDevelopmentSeeder.SeedAsync(app.Services, CancellationToken.None);
 app.Run();
@@ -320,13 +376,7 @@ static bool IsStateMutationPath(PathString path) =>
     path.Value?.Contains("/feedback", StringComparison.Ordinal) == true ||
     path.StartsWithSegments("/v1/internal/evaluation-runs");
 
-static string Member(HttpContext context, string defaultMemberId)
-{
-    var memberId = context.Request.Headers[memberIdHeader].FirstOrDefault();
-    if (string.IsNullOrWhiteSpace(memberId)) return defaultMemberId;
-    if (memberId.Length > 64) throw new ArgumentException("MEMBER_ID_INVALID");
-    return memberId;
-}
+static string Member(HttpContext context) => context.User.FindFirst("member_id")?.Value ?? throw new ArgumentException("MEMBER_AUTHENTICATION_REQUIRED");
 
 static void AddHeaderParameter(OpenApiOperation operation, string name, bool required, string description, int? maxLength = null)
 {

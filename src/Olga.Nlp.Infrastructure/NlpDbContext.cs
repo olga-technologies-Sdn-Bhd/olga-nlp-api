@@ -1,3 +1,4 @@
+using Olga.Nlp.Application;
 using System.Text;
 using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
@@ -29,6 +30,20 @@ public sealed class NlpDbContext(DbContextOptions<NlpDbContext> options) : DbCon
     // Stand-alone writable fixtures are used only by the local InMemory test profile.
     public DbSet<MemberContextEligibilityRow> MemberEligibility => Set<MemberContextEligibilityRow>();
     public DbSet<MemberRelationshipRow> MemberRelationships => Set<MemberRelationshipRow>();
+
+    protected override void OnConfiguring(DbContextOptionsBuilder options) => options.AddInterceptors(new AuditTransactionInterceptor());
+
+    // Ensure even a single EF write has a transaction for SET LOCAL attribution.
+    public override int SaveChanges(bool acceptAllChangesOnSuccess)
+    {
+        if (CurrentActor.Id is not null && Database.IsRelational()) Database.AutoTransactionBehavior = AutoTransactionBehavior.Always;
+        return base.SaveChanges(acceptAllChangesOnSuccess);
+    }
+    public override Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
+    {
+        if (CurrentActor.Id is not null && Database.IsRelational()) Database.AutoTransactionBehavior = AutoTransactionBehavior.Always;
+        return base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+    }
 
     protected override void OnModelCreating(ModelBuilder b)
     {
