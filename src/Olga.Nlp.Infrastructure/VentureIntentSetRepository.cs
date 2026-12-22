@@ -66,6 +66,13 @@ public sealed class VentureIntentSetRepository(NpgsqlDataSource dataSource, NlpD
             db.ChangeTracker.Clear();
             await using var transaction = await db.Database.BeginTransactionAsync(token);
             await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({memberId}, 0))", token);
+            await using (var active = CreateTransactionCommand("""
+                SELECT EXISTS (SELECT 1 FROM iam.member WHERE member_id = @member_id AND status = 'ACTIVE' AND deleted_at IS NULL)
+                """))
+            {
+                Add(active, "member_id", memberId);
+                if (await active.ExecuteScalarAsync(token) is not true) throw new DomainConflictException("MEMBER_NOT_ACTIVE");
+            }
             var replay = await BeginAsync(memberId, request, token);
             if (!replay) await CheckTagChangeAsync(memberId, request.TagFingerprint!, token);
             var response = await saveIntents(replay, token);
