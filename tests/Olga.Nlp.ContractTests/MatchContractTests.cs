@@ -4,13 +4,13 @@ using Olga.Nlp.Contracts;
 
 namespace Olga.Nlp.ContractTests;
 
-public sealed class MatchContractTests : IClassFixture<WebApplicationFactory<Program>>
+public sealed class MatchContractTests : IClassFixture<ContractTestApplicationFactory>
 {
     private static readonly System.Text.Json.JsonSerializerOptions Json = new(System.Text.Json.JsonSerializerDefaults.Web) { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.SnakeCaseLower };
     private readonly HttpClient client;
-    public MatchContractTests(WebApplicationFactory<Program> factory)
+    public MatchContractTests(ContractTestApplicationFactory factory)
     {
-        client = factory.WithMemberSession().CreateClient();
+        client = factory.WithMemberSession().CreateContractClient();
         client.DefaultRequestHeaders.Authorization = new("Bearer", MemberTestAuthentication.Token);
     }
 
