@@ -33,6 +33,9 @@ public sealed class SharingStopTests
         });
         Assert.All(rows.Where(x => x.MemberId != "A" || x.ContextId != "GENERAL"), x => Assert.Equal(expiry, x.ExpiresAt));
         Assert.Equal("DEAD", (await db.ProcessingJobs.SingleAsync()).Status);
+        var replay = await db.SharingStopReplays.SingleAsync();
+        Assert.Equal((short)204, replay.StatusCode);
+        Assert.Equal("NO_CONTENT", replay.ResponseRef);
         await repository.MarkReadyAsync("offering", "", "", new float[1536], "model", "normalizer-v1", default);
         Assert.Equal("INACTIVE", (await db.Intents.AsNoTracking().SingleAsync(x => x.IntentId == "offering")).Status);
         Assert.Empty(await db.Embeddings.ToListAsync());
