@@ -56,6 +56,7 @@ public sealed class NlpDbContext(DbContextOptions<NlpDbContext> options) : DbCon
             e.Property(x => x.ActorId).HasMaxLength(64);
             e.Property(x => x.IdempotencyKey).HasMaxLength(128);
             e.Property(x => x.RequestHash).HasColumnType("character(64)").IsFixedLength();
+            e.Property(x => x.ResponseRef).HasMaxLength(1000);
         });
         b.HasDefaultSchema("nlp");
         b.HasPostgresExtension("vector");
@@ -609,6 +610,7 @@ public sealed class SharingStopReplayRow
     public string IdempotencyKey { get; set; } = "";
     public string RequestHash { get; set; } = new('0', 64);
     public short StatusCode { get; set; } = 204;
+    public string ResponseRef { get; set; } = "NO_CONTENT";
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset ExpiresAt { get; set; }
 }

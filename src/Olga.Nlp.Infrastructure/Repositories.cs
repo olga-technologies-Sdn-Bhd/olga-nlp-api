@@ -20,7 +20,7 @@ public static class EmbeddingBinary
 
 public sealed class IntentRepository(NlpDbContext db) : IIntentRepository
 {
-    public Task StopGeneralSharingAsync(string memberId, string idempotencyKey, CancellationToken ct) =>
+    public Task StopGeneralSharingAsync(string memberId, string idempotencyKey, CancellationToken ct, string? sharingVersion = null) =>
         db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
         {
             if (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 128)
@@ -34,6 +34,16 @@ public sealed class IntentRepository(NlpDbContext db) : IIntentRepository
                 && x.ActorId == memberId && x.IdempotencyKey == idempotencyKey, ct)) return;
 
             var now = DateTimeOffset.UtcNow;
+            if (transaction is not null)
+            {
+                await CheckSharingVersionAsync(memberId, sharingVersion, ct);
+                // Invalidate all prior devices' writes even if there are no intent rows yet.
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    INSERT INTO core.live_preference(member_id, general_until)
+                    VALUES ({memberId}, NULL)
+                    ON CONFLICT (member_id) DO UPDATE SET general_until=NULL, general_share_id=NULL, updated_at=CURRENT_TIMESTAMP
+                    """, ct);
+            }
             var rows = await db.Intents.Where(x => x.MemberId == memberId && x.ContextId == "GENERAL").ToListAsync(ct);
             foreach (var row in rows)
             {
@@ -60,7 +70,52 @@ public sealed class IntentRepository(NlpDbContext db) : IIntentRepository
             if (transaction is not null) await transaction.CommitAsync(ct);
         });
 
-    public async Task UpsertProcessingAsync(Intent intent, string? expectedETag, CancellationToken ct)
+    private async Task CheckSharingVersionAsync(string memberId, string? version, CancellationToken ct)
+    {
+        // Same member lock as Core's visibility commands, then compare the server's version.
+        var resource = "event-write:live:" + memberId;
+        await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({resource}, 0))", ct);
+        if (version is null) return;
+        var versions = await db.Database.SqlQuery<long>($"""
+            SELECT row_version FROM core.live_preference WHERE member_id={memberId}
+            """).ToListAsync(ct);
+        var current = versions.SingleOrDefault();
+        if (version != $"\"{current}\"") throw new DomainConflictException("SHARING_CHANGED");
+    }
+
+    public async Task UpsertProcessingAsync(Intent intent, string? expectedETag, CancellationToken ct, string? sharingVersion = null)
+    {
+        if (intent.ContextId != "GENERAL" || !db.Database.IsRelational())
+        {
+            await SaveIntentAsync(intent, expectedETag, ct);
+            return;
+        }
+
+        async Task SaveGeneralAsync()
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({intent.MemberId}, 0))", ct);
+            await CheckSharingVersionAsync(intent.MemberId, sharingVersion, ct);
+            // The 029 compatibility trigger publishes only legacy, unversioned saves.
+            var mode = sharingVersion is null ? "off" : "on";
+            await db.Database.ExecuteSqlInterpolatedAsync($"SELECT set_config('olga.explicit_sharing', {mode}, true)", ct);
+            await SaveIntentAsync(intent, expectedETag, ct);
+        }
+
+        if (db.Database.CurrentTransaction is not null)
+        {
+            await SaveGeneralAsync();
+            return;
+        }
+        await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            db.ChangeTracker.Clear();
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            await SaveGeneralAsync();
+            await transaction.CommitAsync(ct);
+        });
+    }
+
+    private async Task SaveIntentAsync(Intent intent, string? expectedETag, CancellationToken ct)
     {
         var row = await db.Intents.SingleOrDefaultAsync(x => x.IntentId == intent.IntentId, ct);
         if (row is null)

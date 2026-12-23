@@ -31,8 +31,8 @@ public sealed class IntentService(IIntentRepository intents, ITextNormalizer nor
 {
     private const string PreprocessingVersion = "normalizer-v1";
 
-    public Task StopGeneralSharingAsync(string memberId, string idempotencyKey, CancellationToken ct) =>
-        intents.StopGeneralSharingAsync(memberId, idempotencyKey, ct);
+    public Task StopGeneralSharingAsync(string memberId, string idempotencyKey, CancellationToken ct, string? sharingVersion = null) =>
+        intents.StopGeneralSharingAsync(memberId, idempotencyKey, ct, sharingVersion);
 
     public async Task<IntentResponse> SaveAsync(string memberId, IntentUpsertRequest request, string? expectedETag, CancellationToken ct,
         Func<CancellationToken, Task>? bindIntent = null)
@@ -72,7 +72,7 @@ public sealed class IntentService(IIntentRepository intents, ITextNormalizer nor
             request.Category, request.Industry, request.Geography, normalized.Hash,
             normalized.Language, normalized.ContainsPii, now, now, string.Empty, request.OfferingId, request.BuyerIndustries);
 
-        await intents.UpsertProcessingAsync(pending, expectedETag, ct);
+        await intents.UpsertProcessingAsync(pending, expectedETag, ct, request.SharingVersion);
         if (bindIntent is not null) await bindIntent(ct);
         var processed = await dispatcher.DispatchAsync(pending, ct);
         var saved = processed ?? await intents.GetAsync(memberId, request.IntentId, ct) ?? pending;

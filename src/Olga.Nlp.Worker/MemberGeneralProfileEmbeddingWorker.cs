@@ -50,24 +50,16 @@ public sealed class MemberGeneralProfileEmbeddingWorker(
     private async Task<IReadOnlyList<Candidate>> FindCandidatesAsync(CancellationToken ct)
     {
         await using var command = dataSource.CreateCommand("""
-            SELECT link.contact_link_pk,link.owner_member_id,link.contact_member_id,state.primary_venture_pk,
+            SELECT profile.contact_link_pk,profile.owner_member_id,profile.contact_member_id,profile.primary_venture_pk,
                    concat_ws(E'\n',NULLIF(profile.headline,''),NULLIF(profile.role_category,''),NULLIF(profile.professional_summary,'')),
                    profile.headline,profile.role_category,profile.professional_summary,model.preprocessing_version,profile.updated_at
-            FROM social.contact_link link
-            JOIN iam.member member ON member.member_id=link.contact_member_id AND member.status='ACTIVE' AND member.deleted_at IS NULL
-            JOIN core.member_profile profile ON profile.member_id=member.member_id AND profile.profile_status='ACTIVE'
-            JOIN social.sci_member_state state ON state.owner_member_id=link.owner_member_id
-              AND state.primary_venture_pk IS NOT NULL AND state.primary_intent_set_pk IS NOT NULL
+            FROM nlp.sci_profile_embedding_inputs profile
             JOIN nlp.nlp_model_version model ON model.model_version=@model_version AND model.status='ACTIVE'
-            LEFT JOIN social.sci_member_state contact_state ON contact_state.owner_member_id=link.contact_member_id
             LEFT JOIN nlp.sci_estimated_contact_embedding current_embedding
-              ON current_embedding.contact_link_pk=link.contact_link_pk AND current_embedding.model_version=model.model_version
+              ON current_embedding.contact_link_pk=profile.contact_link_pk AND current_embedding.model_version=model.model_version
              AND current_embedding.status='ACTIVE'
-            WHERE link.lifecycle_state IN ('INVITED','JOINED','REQUEST_PENDING','CONNECTED')
-              AND contact_state.primary_intent_set_pk IS NULL
-              AND concat_ws('',profile.headline,profile.role_category,profile.professional_summary)<>''
-              AND (current_embedding.sci_estimated_contact_embedding_pk IS NULL OR current_embedding.updated_at<profile.updated_at)
-            ORDER BY link.contact_link_pk
+            WHERE current_embedding.sci_estimated_contact_embedding_pk IS NULL OR current_embedding.updated_at<profile.updated_at
+            ORDER BY profile.contact_link_pk
             LIMIT 50
             """);
         Add(command, "model_version", embeddings.ModelVersion);
@@ -93,6 +85,20 @@ public sealed class MemberGeneralProfileEmbeddingWorker(
         await using var connection = await dataSource.OpenConnectionAsync(ct);
         await using var transaction = await connection.BeginTransactionAsync(ct);
         await using var command = new NpgsqlCommand("""
+            SELECT nlp.queue_sci_profile_if_current(@contact_link_pk,@owner_member_id,@contact_member_id,
+                @venture_pk,@profile_updated_at,@job_id,@dedupe_key)
+            """, connection, transaction);
+        command.Parameters.AddWithValue("contact_link_pk", candidate.ContactLinkPk);
+        Add(command,"model_version",embeddings.ModelVersion); Add(command,"input_hash",candidate.InputHash);
+        Add(command,"preprocessing_version",candidate.PreprocessingVersion); Add(command,"owner_member_id",candidate.OwnerMemberId);
+        Add(command,"contact_member_id",candidate.ContactMemberId); command.Parameters.AddWithValue("venture_pk",candidate.VenturePk);
+        Add(command,"embedding_id",StableId("estimated",$"{candidate.ContactLinkPk}:{embeddings.ModelVersion}:{candidate.InputHash}"));
+        var changeKey=$"{candidate.InputHash}:{candidate.ProfileUpdatedAt.ToUnixTimeMilliseconds()}";
+        Add(command,"job_id",StableId("job",$"general:{candidate.OwnerMemberId}:{candidate.ContactLinkPk}:{changeKey}"));
+        Add(command,"dedupe_key",$"general-profile:{candidate.OwnerMemberId}:{candidate.ContactLinkPk}:{changeKey}");
+        command.Parameters.AddWithValue("profile_updated_at", candidate.ProfileUpdatedAt);
+        if (await command.ExecuteScalarAsync(ct) is not true) return;
+        command.CommandText = """
             UPDATE nlp.sci_estimated_contact_embedding SET status='SUPERSEDED',updated_at=CURRENT_TIMESTAMP
             WHERE contact_link_pk=@contact_link_pk AND model_version=@model_version AND status='ACTIVE';
 
@@ -104,19 +110,7 @@ public sealed class MemberGeneralProfileEmbeddingWorker(
             ON CONFLICT(contact_link_pk,model_version,input_hash) DO UPDATE SET
               preprocessing_version=EXCLUDED.preprocessing_version,embedding=EXCLUDED.embedding,
               structured_profile_json=EXCLUDED.structured_profile_json,status='ACTIVE',updated_at=CURRENT_TIMESTAMP;
-
-            INSERT INTO nlp.sci_scoring_job(job_id,owner_member_id,venture_pk,trigger_member_id,trigger_type,dedupe_key)
-            VALUES(@job_id,@owner_member_id,@venture_pk,@contact_member_id,'CONTACT_PROFILE_CHANGED',@dedupe_key)
-            ON CONFLICT(dedupe_key) DO NOTHING;
-            """, connection, transaction);
-        command.Parameters.AddWithValue("contact_link_pk", candidate.ContactLinkPk);
-        Add(command,"model_version",embeddings.ModelVersion); Add(command,"input_hash",candidate.InputHash);
-        Add(command,"preprocessing_version",candidate.PreprocessingVersion); Add(command,"owner_member_id",candidate.OwnerMemberId);
-        Add(command,"contact_member_id",candidate.ContactMemberId); command.Parameters.AddWithValue("venture_pk",candidate.VenturePk);
-        Add(command,"embedding_id",StableId("estimated",$"{candidate.ContactLinkPk}:{embeddings.ModelVersion}:{candidate.InputHash}"));
-        var changeKey=$"{candidate.InputHash}:{candidate.ProfileUpdatedAt.ToUnixTimeMilliseconds()}";
-        Add(command,"job_id",StableId("job",$"general:{candidate.OwnerMemberId}:{candidate.ContactLinkPk}:{changeKey}"));
-        Add(command,"dedupe_key",$"general-profile:{candidate.OwnerMemberId}:{candidate.ContactLinkPk}:{changeKey}");
+            """;
         command.Parameters.AddWithValue("embedding",new Vector(values));
         command.Parameters.Add("profile",NpgsqlDbType.Jsonb).Value=candidate.ProfileJson;
         await command.ExecuteNonQueryAsync(ct);

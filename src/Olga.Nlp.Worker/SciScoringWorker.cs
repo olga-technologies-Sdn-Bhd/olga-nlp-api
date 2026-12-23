@@ -24,10 +24,10 @@ public sealed class SciScoringWorker(NpgsqlDataSource dataSource, ILogger<SciSco
         {
             try
             {
+                await LogBlockedQueueAsync(stoppingToken);
                 var job = await TryLeaseAsync(stoppingToken);
                 if (job is null)
                 {
-                    await LogBlockedQueueAsync(stoppingToken);
                     await Task.Delay(IdleDelay, stoppingToken);
                     continue;
                 }
@@ -52,6 +52,13 @@ public sealed class SciScoringWorker(NpgsqlDataSource dataSource, ILogger<SciSco
                 FROM nlp.sci_scoring_job j
                 WHERE j.status IN ('PENDING','FAILED','RUNNING')
                   AND j.available_at <= CURRENT_TIMESTAMP
+                  AND NOT EXISTS (
+                      SELECT 1 FROM nlp.sci_scoring_job earlier
+                      WHERE earlier.owner_member_id=j.owner_member_id
+                        AND earlier.projection_version=j.projection_version
+                        AND earlier.sci_scoring_job_pk < j.sci_scoring_job_pk
+                        AND earlier.status IN ('PENDING','FAILED','RUNNING')
+                  )
                   AND (j.locked_until IS NULL OR j.locked_until < CURRENT_TIMESTAMP)
                   AND EXISTS (
                       SELECT 1 FROM nlp.sci_scoring_config c
@@ -63,15 +70,19 @@ public sealed class SciScoringWorker(NpgsqlDataSource dataSource, ILogger<SciSco
                 LIMIT 1 FOR UPDATE SKIP LOCKED
             )
             UPDATE nlp.sci_scoring_job j
-               SET status='RUNNING', locked_until=CURRENT_TIMESTAMP + interval '2 minutes',
+               SET status='RUNNING', lease_id=gen_random_uuid(), locked_until=clock_timestamp() + interval '2 minutes',
+                   -- A legacy worker may have committed link scores before its first
+                   -- checkpoint. Keep interrupted legacy jobs on their original path.
+                   scored_count=CASE WHEN j.status='PENDING' AND j.processed_count=0 AND j.attempt_count=0
+                                     THEN 0 ELSE j.scored_count END,
                    attempt_count=attempt_count + 1, error_code=NULL, updated_at=CURRENT_TIMESTAMP
               FROM next_job n
              WHERE j.sci_scoring_job_pk=n.sci_scoring_job_pk
-            RETURNING j.job_id, j.owner_member_id, j.venture_pk, j.after_link_pk, j.processed_count, j.attempt_count
+            RETURNING j.job_id, j.owner_member_id, j.venture_pk, j.after_link_pk, j.lease_id, j.attempt_count, j.scored_count IS NULL
             """, connection, transaction);
         SciJob? result = null;
         await using (var reader = await command.ExecuteReaderAsync(ct))
-            if (await reader.ReadAsync(ct)) result = new(reader.GetString(0), reader.GetString(1), reader.GetInt64(2), reader.GetInt64(3), reader.GetInt32(4), reader.GetInt32(5));
+            if (await reader.ReadAsync(ct)) result = new(reader.GetString(0), reader.GetString(1), reader.GetInt64(2), reader.GetInt64(3), reader.GetGuid(4), reader.GetInt32(5), reader.GetBoolean(6));
         await transaction.CommitAsync(ct);
         return result;
     }
@@ -91,72 +102,111 @@ public sealed class SciScoringWorker(NpgsqlDataSource dataSource, ILogger<SciSco
                        SELECT 1 FROM nlp.sci_scoring_config
                        WHERE scoring_config_id='SCI_GLOBAL_V2' AND status='ACTIVE'
                          AND effective_from <= CURRENT_TIMESTAMP
-                         AND (effective_to IS NULL OR effective_to > CURRENT_TIMESTAMP))
+                         AND (effective_to IS NULL OR effective_to > CURRENT_TIMESTAMP)),
+                   overdue, stalled, membership_mismatches FROM nlp.sci_publication_health
             """);
         await using var reader = await command.ExecuteReaderAsync(ct);
-        if (await reader.ReadAsync(ct) && reader.GetBoolean(0) && !reader.GetBoolean(1))
+        if (!await reader.ReadAsync(ct)) return;
+        if (reader.GetInt64(4) > 0)
+            logger.LogWarning("SCI membership mismatch in {MismatchCount} contact or summary rows", reader.GetInt64(4));
+        if (reader.GetInt32(2) > 0 || reader.GetInt32(3) > 0)
+            logger.LogWarning("SCI publication overdue: {Overdue} jobs, {Stalled} stalled projections", reader.GetInt32(2), reader.GetInt32(3));
+        if (reader.GetBoolean(0) && !reader.GetBoolean(1))
             logger.LogError("SCI scoring queue is blocked: approved SCI_GLOBAL_V2 is not active");
     }
 
     private async Task ProcessAsync(SciJob job, CancellationToken ct)
     {
+        var failedCandidates = 0;
         try
         {
-            await using var current = dataSource.CreateCommand("SELECT nlp.is_current_sci_scoring_job(@job_id, NULL, false)");
-            Add(current, "job_id", job.JobId);
+            await using var connection = await dataSource.OpenConnectionAsync(ct);
+            await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
+            await using var current = new NpgsqlCommand(
+                "SELECT nlp.lock_sci_job_inputs(@job_id, @lease_id)", connection, transaction);
+            BindLease(current, job);
             if (await current.ExecuteScalarAsync(ct) is not true)
             {
-                await UpdateJobAsync(job, "DEAD", job.AfterLinkPk, job.ProcessedCount, "SCI_PROJECTION_SUPERSEDED", null, ct);
+                await RecordFailureAsync(job, "SCI_PROJECTION_SUPERSEDED", 0, true, connection, transaction, ct);
+                await transaction.CommitAsync(ct);
                 return;
             }
 
-            var config = await ReadConfigurationAsync(ct);
-            var candidates = await ReadCandidatesAsync(job, ct);
-            foreach (var candidate in candidates.Where(x => x.ForwardDistance is not null))
+            var heartbeat = System.Diagnostics.Stopwatch.StartNew();
+            var config = await ReadConfigurationAsync(connection, transaction, ct);
+            var candidates = await ReadCandidatesAsync(connection, transaction, job, ct);
+            var skipped = new List<long>();
+            var scoredLinks = new List<long>(candidates.Count);
+            foreach (var candidate in candidates)
             {
-                var forward = NormalizeSimilarity(candidate.ForwardDistance!.Value, config.CosineFloor, config.CosineSpan);
+                if (heartbeat.Elapsed >= TimeSpan.FromMinutes(1))
+                {
+                    // The page holds the job row lock. Extend the deadline only for its live token.
+                    current.CommandText = """
+                        UPDATE nlp.sci_scoring_job SET locked_until=clock_timestamp() + interval '2 minutes'
+                        WHERE job_id=@job_id AND status='RUNNING' AND lease_id=@lease_id
+                          AND locked_until > clock_timestamp()
+                        """;
+                    if (await current.ExecuteNonQueryAsync(ct) != 1)
+                        throw new InvalidOperationException("SCI_LEASE_LOST");
+                    heartbeat.Restart();
+                }
+                if (candidate.ForwardDistance is null)
+                {
+                    skipped.Add(candidate.ContactLinkPk);
+                    continue;
+                }
+                failedCandidates = 1;
+                var forward = NormalizeSimilarity(candidate.ForwardDistance.Value, config.CosineFloor, config.CosineSpan);
                 var reverse = candidate.ReverseDistance is null ? (double?)null : NormalizeSimilarity(candidate.ReverseDistance.Value, config.CosineFloor, config.CosineSpan);
                 var semantic = reverse is null ? forward : Math.Max(forward, reverse.Value);
                 var complementarity = reverse is null ? forward : (forward + reverse.Value) / 2d;
                 var recency = Recency(candidate, config, DateTimeOffset.UtcNow);
-                await ApplyAsync(job, candidate, config, semantic, complementarity, recency, ct);
+                await ApplyAsync(connection, transaction, job, candidate, config, semantic, complementarity, recency, ct);
+                scoredLinks.Add(candidate.ContactLinkPk);
+                failedCandidates = 0;
             }
 
-            var more = candidates.Count == BatchSize;
-            var nextPk = candidates.Count == 0 ? job.AfterLinkPk : candidates[^1].ContactLinkPk;
-            if (more)
-                await UpdateJobAsync(job, "PENDING", nextPk, job.ProcessedCount + candidates.Count, null, DateTimeOffset.UtcNow, ct);
-            else
-                await CompleteJobAsync(job, nextPk, job.ProcessedCount + candidates.Count, config, ct);
+            // Scores, history, link events, counts and cursor either all commit or all retry.
+            var lastLink = candidates.Count == 0 ? job.AfterLinkPk : candidates[^1].ContactLinkPk;
+            await SavePageAsync(connection, transaction, job, lastLink, candidates.Count, skipped, scoredLinks, config, ct);
+            await transaction.CommitAsync(ct);
+            logger.LogInformation("SCI page committed for {JobId}: {Scored} scored, {Skipped} skipped, cursor {Cursor}",
+                job.JobId, candidates.Count - skipped.Count, skipped.Count, lastLink);
         }
-        catch (Exception exception) when (exception is not OperationCanceledException)
+        catch (Exception exception) when (!ct.IsCancellationRequested)
         {
+            await using var connection = await dataSource.OpenConnectionAsync(ct);
             var dead = job.AttemptCount >= MaxAttempts;
-            await UpdateJobAsync(job, dead ? "DEAD" : "FAILED", job.AfterLinkPk, job.ProcessedCount, ErrorCode(exception),
-                dead ? null : DateTimeOffset.UtcNow.AddSeconds(Math.Min(300, 10 * Math.Pow(2, job.AttemptCount - 1))), ct);
-            logger.LogWarning(exception, "SCI v2 job {JobId} failed on attempt {AttemptCount}", job.JobId, job.AttemptCount);
+            if (await RecordFailureAsync(job, ErrorCode(exception), failedCandidates, dead, connection, null, ct))
+            {
+                if (dead) logger.LogError(exception, "SCI scoring retries exhausted for {JobId}", job.JobId);
+                else logger.LogWarning(exception, "SCI v2 job {JobId} failed on attempt {AttemptCount}", job.JobId, job.AttemptCount);
+            }
         }
     }
 
-    private async Task<SciConfiguration> ReadConfigurationAsync(CancellationToken ct)
+    private static async Task<SciConfiguration> ReadConfigurationAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        CancellationToken ct)
     {
-        await using var command = dataSource.CreateCommand("""
+        await using var command = new NpgsqlCommand("""
             SELECT scoring_config_id, scorer_version, cosine_floor, cosine_span,
                    recency_full_days, recency_decay_days, estimated_recency
             FROM nlp.sci_scoring_config
             WHERE scoring_config_id='SCI_GLOBAL_V2' AND status='ACTIVE'
               AND effective_from <= CURRENT_TIMESTAMP AND (effective_to IS NULL OR effective_to > CURRENT_TIMESTAMP)
             LIMIT 1
-            """);
+            """, connection, transaction);
         await using var reader = await command.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct)) throw new InvalidOperationException("SCI_V2_ACTIVE_CONFIGURATION_MISSING");
         return new(reader.GetString(0), reader.GetString(1), Double(reader, 2), Double(reader, 3),
             reader.GetInt16(4), reader.GetInt16(5), Double(reader, 6));
     }
 
-    private async Task<List<SciCandidate>> ReadCandidatesAsync(SciJob job, CancellationToken ct)
+    private static async Task<List<SciCandidate>> ReadCandidatesAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        SciJob job, CancellationToken ct)
     {
-        await using var command = dataSource.CreateCommand("SELECT * FROM nlp.get_sci_v2_scoring_candidates(@owner_member_id,@after_link_pk,@max_rows)");
+        await using var command = new NpgsqlCommand("SELECT * FROM nlp.get_sci_v2_scoring_candidates(@owner_member_id,@after_link_pk,@max_rows)", connection, transaction);
         Add(command, "owner_member_id", job.OwnerMemberId);
         command.Parameters.AddWithValue("after_link_pk", job.AfterLinkPk);
         command.Parameters.AddWithValue("max_rows", BatchSize);
@@ -173,7 +223,8 @@ public sealed class SciScoringWorker(NpgsqlDataSource dataSource, ILogger<SciSco
         return rows;
     }
 
-    private async Task ApplyAsync(SciJob job, SciCandidate candidate, SciConfiguration config, double semantic, double complementarity, double recency, CancellationToken ct)
+    private static async Task ApplyAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        SciJob job, SciCandidate candidate, SciConfiguration config, double semantic, double complementarity, double recency, CancellationToken ct)
     {
         var stableKey = $"{job.JobId}:{candidate.ContactLinkPk}";
         var explanation = JsonSerializer.Serialize(new
@@ -185,7 +236,7 @@ public sealed class SciScoringWorker(NpgsqlDataSource dataSource, ILogger<SciSco
             recency_component = recency,
             estimated = candidate.IsEstimated
         });
-        await using var command = dataSource.CreateCommand("""
+        await using var command = new NpgsqlCommand("""
             WITH current_job AS MATERIALIZED (
                 SELECT @contact_link_pk AS contact_link_pk
                 WHERE nlp.is_current_sci_scoring_job(@cause_event_id,@owner_intent_set_pk,true)
@@ -195,8 +246,11 @@ public sealed class SciScoringWorker(NpgsqlDataSource dataSource, ILogger<SciSco
               @score_run_id,current_job.contact_link_pk,@venture_pk,@owner_intent_set_pk,@contact_intent_set_pk,
               @scoring_config_id,@semantic_component,@complementarity_component,@recency_component,
               @is_estimated,@explanation_json,@model_version,@preprocessing_version,@scorer_version,
-              @cause_event_id,@scored_at,true) score
-            """);
+              @cause_event_id,@scored_at,@legacy_publication) score
+            """, connection, transaction);
+        // Only a partially processed pre-upgrade job still publishes link by link.
+        // New jobs stage history until Core commits the entire projection.
+        command.Parameters.AddWithValue("legacy_publication", job.LegacyPublication);
         Add(command, "score_run_id", StableId("run", stableKey));
         command.Parameters.AddWithValue("contact_link_pk", candidate.ContactLinkPk);
         command.Parameters.AddWithValue("venture_pk", candidate.OwnerVenturePk);
@@ -213,44 +267,71 @@ public sealed class SciScoringWorker(NpgsqlDataSource dataSource, ILogger<SciSco
         Add(command, "scorer_version", config.ScorerVersion);
         Add(command, "cause_event_id", job.JobId);
         command.Parameters.AddWithValue("scored_at", DateTimeOffset.UtcNow);
-        await command.ExecuteNonQueryAsync(ct);
+        if (await command.ExecuteScalarAsync(ct) is null)
+            throw new InvalidOperationException("SCI_INPUTS_CHANGED");
     }
 
-    private async Task UpdateJobAsync(SciJob job, string status, long afterPk, int processed, string? error, DateTimeOffset? availableAt, CancellationToken ct)
+    private static void BindLease(NpgsqlCommand command, SciJob job)
     {
-        await using var command = dataSource.CreateCommand("""
-            UPDATE nlp.sci_scoring_job SET status=@status, after_link_pk=@after_link_pk, processed_count=@processed_count,
-              attempt_count=CASE WHEN @status IN ('PENDING','SUCCEEDED') THEN 0 ELSE attempt_count END,
-              locked_until=NULL, error_code=@error_code, available_at=COALESCE(@available_at,available_at), updated_at=CURRENT_TIMESTAMP
-            WHERE job_id=@job_id
-            """);
-        Add(command, "status", status);
-        command.Parameters.AddWithValue("after_link_pk", afterPk);
-        command.Parameters.AddWithValue("processed_count", processed);
-        Add(command, "error_code", error);
-        command.Parameters.Add("available_at", NpgsqlDbType.TimestampTz).Value = availableAt is null ? DBNull.Value : availableAt.Value;
         Add(command, "job_id", job.JobId);
-        await command.ExecuteNonQueryAsync(ct);
+        command.Parameters.AddWithValue("lease_id", job.LeaseId);
     }
 
-    private async Task CompleteJobAsync(SciJob job,long afterPk,int processed,SciConfiguration config,CancellationToken ct)
+    private static async Task<bool> RecordFailureAsync(SciJob job, string error, int failedCandidates, bool dead,
+        NpgsqlConnection connection, NpgsqlTransaction? transaction, CancellationToken ct)
     {
-        await using var command=dataSource.CreateCommand("""
-            WITH completed AS (
-              UPDATE nlp.sci_scoring_job SET status='SUCCEEDED',after_link_pk=@after_link_pk,
-                processed_count=@processed_count,error_code=NULL,locked_until=NULL,updated_at=CURRENT_TIMESTAMP
-              WHERE job_id=@job_id
-              RETURNING job_id,owner_member_id,venture_pk,processed_count
+        await using var command = new NpgsqlCommand("""
+            UPDATE nlp.sci_scoring_job
+            SET status=@status, lease_id=NULL, locked_until=NULL, error_code=@error_code,
+                failed_count=@failed, available_at=clock_timestamp() + @delay, updated_at=CURRENT_TIMESTAMP
+            WHERE job_id=@job_id AND status='RUNNING' AND lease_id=@lease_id
+            """, connection, transaction);
+        BindLease(command, job);
+        Add(command, "status", dead ? "DEAD" : "FAILED");
+        Add(command, "error_code", error);
+        command.Parameters.AddWithValue("failed", failedCandidates);
+        command.Parameters.AddWithValue("delay", TimeSpan.FromSeconds(Math.Min(300, 10 * Math.Pow(2, job.AttemptCount - 1))));
+        return await command.ExecuteNonQueryAsync(ct) == 1;
+    }
+
+    private static async Task SavePageAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        SciJob job, long lastLink, int visited, List<long> skipped, List<long> scoredLinks, SciConfiguration config, CancellationToken ct)
+    {
+        await using var command = new NpgsqlCommand("""
+            WITH saved AS (
+                UPDATE nlp.sci_scoring_job SET status=@status, after_link_pk=@after_link_pk,
+                    processed_count=processed_count + @visited, scored_count=scored_count + @scored,
+                    skipped_count=skipped_count + @skipped, failed_count=0,
+                    skipped_links=array_cat(skipped_links, @skipped_links),
+                    scored_links=CASE WHEN scored_count IS NULL THEN scored_links
+                                      ELSE array_cat(scored_links, @scored_links) END,
+                    attempt_count=0, lease_id=NULL, locked_until=NULL,
+                    available_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
+                WHERE job_id=@job_id AND status='RUNNING' AND lease_id=@lease_id
+                  AND locked_until > clock_timestamp() AND after_link_pk=@previous
+                RETURNING job_id,owner_member_id,venture_pk,processed_count,status
+            ), emitted AS (
+                INSERT INTO ops.outbox_event(outbox_event_id,aggregate_type,aggregate_id,event_type,payload_json)
+                SELECT 'sci_done_'||substr(md5(job_id),1,32),'SCI_MEMBER',owner_member_id,'SciScoringCompleted.v1',
+                    jsonb_build_object('job_id',job_id,'owner_member_id',owner_member_id,'venture_pk',venture_pk,
+                        'processed_count',processed_count,'scorer_version',@scorer_version,'scoring_config_id',@scoring_config_id)
+                FROM saved WHERE status='SUCCEEDED'
             )
-            INSERT INTO ops.outbox_event(outbox_event_id,aggregate_type,aggregate_id,event_type,payload_json)
-            SELECT 'sci_done_'||substr(md5(job_id),1,32),'SCI_MEMBER',owner_member_id,'SciScoringCompleted.v1',
-              jsonb_build_object('job_id',job_id,'owner_member_id',owner_member_id,'venture_pk',venture_pk,
-                'processed_count',processed_count,'scorer_version',@scorer_version,'scoring_config_id',@scoring_config_id)
-            FROM completed ON CONFLICT DO NOTHING
-            """);
-        command.Parameters.AddWithValue("after_link_pk",afterPk);command.Parameters.AddWithValue("processed_count",processed);
-        Add(command,"job_id",job.JobId);Add(command,"scorer_version",config.ScorerVersion);Add(command,"scoring_config_id",config.Id);
-        await command.ExecuteNonQueryAsync(ct);
+            SELECT count(*) FROM saved
+            """, connection, transaction);
+        BindLease(command, job);
+        Add(command, "status", visited == BatchSize ? "PENDING" : "SUCCEEDED");
+        command.Parameters.AddWithValue("previous", job.AfterLinkPk);
+        command.Parameters.AddWithValue("after_link_pk", lastLink);
+        command.Parameters.AddWithValue("visited", visited);
+        command.Parameters.AddWithValue("scored", scoredLinks.Count);
+        command.Parameters.AddWithValue("scored_links", NpgsqlDbType.Array | NpgsqlDbType.Bigint, scoredLinks.ToArray());
+        command.Parameters.AddWithValue("skipped", skipped.Count);
+        command.Parameters.AddWithValue("skipped_links", NpgsqlDbType.Array | NpgsqlDbType.Bigint, skipped.ToArray());
+        Add(command, "scorer_version", config.ScorerVersion);
+        Add(command, "scoring_config_id", config.Id);
+        if (await command.ExecuteScalarAsync(ct) is not 1L)
+            throw new InvalidOperationException("SCI_LEASE_LOST");
     }
 
     private static double NormalizeSimilarity(double cosineDistance, double floor, double span) =>
@@ -271,7 +352,14 @@ public sealed class SciScoringWorker(NpgsqlDataSource dataSource, ILogger<SciSco
 
     private static string ErrorCode(Exception exception)
     {
-        var value = (exception is PostgresException postgres ? $"PG_{postgres.SqlState}" : exception.Message).Replace(' ', '_');
+        var value = exception switch
+        {
+            PostgresException { SqlState: "P0271" } => "SCI_OWNER_INPUTS_MISSING",
+            PostgresException { SqlState: "P0272" } => "SCI_CONFIG_CHANGED",
+            PostgresException { SqlState: "P0273" } => "SCI_LEASE_LOST",
+            PostgresException postgres => $"PG_{postgres.SqlState}",
+            _ => exception.Message.Replace(' ', '_')
+        };
         return string.IsNullOrWhiteSpace(value) ? "SCI_SCORING_FAILED" : value[..Math.Min(64, value.Length)];
     }
 
@@ -279,7 +367,7 @@ public sealed class SciScoringWorker(NpgsqlDataSource dataSource, ILogger<SciSco
     private static string? NullableString(NpgsqlDataReader reader, int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
     private static void Add(NpgsqlCommand command, string name, string? value) => command.Parameters.Add(name, NpgsqlDbType.Varchar).Value = value is null ? DBNull.Value : value;
 
-    private sealed record SciJob(string JobId, string OwnerMemberId, long VenturePk, long AfterLinkPk, int ProcessedCount, int AttemptCount);
+    private sealed record SciJob(string JobId, string OwnerMemberId, long VenturePk, long AfterLinkPk, Guid LeaseId, int AttemptCount, bool LegacyPublication);
     private sealed record SciConfiguration(string Id, string ScorerVersion, double CosineFloor, double CosineSpan, short RecencyFullDays, short RecencyDecayDays, double EstimatedRecency);
     private sealed record SciCandidate(
         long ContactLinkPk, string LinkId, string? ContactMemberId, string LifecycleState,
