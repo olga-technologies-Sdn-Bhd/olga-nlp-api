@@ -13,7 +13,7 @@ var connection = builder.Configuration.GetConnectionString("PostgreSql")
 var connectionBuilder = new NpgsqlConnectionStringBuilder(connection)
 {
     Pooling = true,
-    MaxPoolSize = 20,
+    MaxPoolSize = builder.Configuration.GetValue<int?>("Database:MaxPoolSize") ?? 20,
     CommandTimeout = 60,
     SslMode = SslMode.VerifyFull
 };

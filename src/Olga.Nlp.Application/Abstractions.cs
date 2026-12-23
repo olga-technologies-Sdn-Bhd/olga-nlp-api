@@ -29,8 +29,8 @@ public interface IExplanationGenerator { (IReadOnlyList<string> Codes, string Te
 
 public interface IIntentRepository
 {
-    Task StopGeneralSharingAsync(string memberId, string idempotencyKey, CancellationToken ct);
-    Task UpsertProcessingAsync(Intent intent, string? expectedETag, CancellationToken ct);
+    Task StopGeneralSharingAsync(string memberId, string idempotencyKey, CancellationToken ct, string? sharingVersion = null);
+    Task UpsertProcessingAsync(Intent intent, string? expectedETag, CancellationToken ct, string? sharingVersion = null);
     Task<Intent?> GetAsync(string memberId, string intentId, CancellationToken ct);
     Task<Intent> MarkReadyAsync(string intentId, string normalizedText, string normalizedHash, float[] embedding, string modelVersion, string preprocessingVersion, CancellationToken ct);
 }
@@ -73,7 +73,7 @@ public interface IFeedbackRepository
 
 public interface IIntentService
 {
-    Task StopGeneralSharingAsync(string memberId, string idempotencyKey, CancellationToken ct);
+    Task StopGeneralSharingAsync(string memberId, string idempotencyKey, CancellationToken ct, string? sharingVersion = null);
     Task<IntentResponse> SaveAsync(string memberId, IntentUpsertRequest request, string? expectedETag, CancellationToken ct,
         Func<CancellationToken, Task>? bindIntent = null);
     Task<IntentDetailResponse?> GetAsync(string memberId, string intentId, CancellationToken ct);

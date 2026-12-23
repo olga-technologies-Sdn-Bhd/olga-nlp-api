@@ -103,7 +103,7 @@ else
     var connectionBuilder = new NpgsqlConnectionStringBuilder(connection)
     {
         Pooling = true,
-        MaxPoolSize = 25,
+        MaxPoolSize = builder.Configuration.GetValue<int?>("Database:MaxPoolSize") ?? 25,
         CommandTimeout = 15,
         SslMode = SslMode.VerifyFull
     };
@@ -199,6 +199,10 @@ app.Use(async (context, next) =>
 
         await next();
     }
+    catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
+    {
+        if (!context.Response.HasStarted) context.Response.StatusCode = 499;
+    }
     catch (DomainConflictException exception) { await WriteError(context, 409, exception.Code, SafeMessage(exception.Code)); }
     catch (DbUpdateConcurrencyException) { await WriteError(context, 409, "RESOURCE_VERSION_CONFLICT", SafeMessage("RESOURCE_VERSION_CONFLICT")); }
     catch (DbUpdateException exception) when (exception.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation }) { await WriteError(context, 409, "RESOURCE_CONFLICT", SafeMessage("RESOURCE_CONFLICT")); }
@@ -253,7 +257,7 @@ memberV1.MapGet("/primary-intents/history", async (HttpContext context, string? 
 
 memberV1.MapPost("/intents/stop-sharing", async (HttpContext context, IIntentService service, CancellationToken ct) =>
 {
-    await service.StopGeneralSharingAsync(Member(context), context.Request.Headers[idempotencyKeyHeader].ToString(), ct);
+    await service.StopGeneralSharingAsync(Member(context), context.Request.Headers[idempotencyKeyHeader].ToString(), ct, context.Request.Headers.IfMatch.FirstOrDefault());
     return Results.NoContent();
 });
 
@@ -401,7 +405,7 @@ static void AddHeaderParameter(OpenApiOperation operation, string name, bool req
     });
 }
 
-static bool IsTransientDatabaseState(string sqlState) => sqlState is
+static bool IsTransientDatabaseState(string sqlState) => sqlState is "53300" or
     PostgresErrorCodes.SerializationFailure or
     PostgresErrorCodes.DeadlockDetected or
     PostgresErrorCodes.LockNotAvailable or
@@ -415,6 +419,13 @@ static async Task<IResult> ErrorResult(HttpContext context, int status, string c
 
 static async Task WriteError(HttpContext context, int status, string code, string message, Exception? exception = null)
 {
+    if (status == 503 && !context.Response.HasStarted)
+    {
+        context.Response.Headers["Retry-After"] = "2";
+        var route = (context.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText;
+        context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Availability")
+            .LogWarning("Service unavailable {Method} {Route} {Code} {TraceId}", context.Request.Method, route, code, context.TraceIdentifier);
+    }
     if (context.Response.HasStarted) return;
     context.Response.StatusCode = status;
     context.Response.ContentType = "application/problem+json";

@@ -49,7 +49,8 @@ public sealed record IntentUpsertRequest(
     string? Geography = null,
     string? Language = null,
     string? OfferingId = null,
-    string? BuyerIndustries = null);
+    string? BuyerIndustries = null,
+    string? SharingVersion = null);
 
 public sealed record VentureIntentSetUpsertRequest(
     string IntentSetId,
