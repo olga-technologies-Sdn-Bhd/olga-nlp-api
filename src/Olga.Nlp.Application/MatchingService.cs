@@ -72,7 +72,7 @@ public sealed class IntentService(IIntentRepository intents, ITextNormalizer nor
             request.Category, request.Industry, request.Geography, normalized.Hash,
             normalized.Language, normalized.ContainsPii, now, now, string.Empty, request.OfferingId, request.BuyerIndustries);
 
-        await intents.UpsertProcessingAsync(pending, expectedETag, ct, request.SharingVersion);
+        await intents.UpsertProcessingAsync(pending, expectedETag, ct, request.SharingVersion, primary: bindIntent is not null);
         if (bindIntent is not null) await bindIntent(ct);
         var processed = await dispatcher.DispatchAsync(pending, ct);
         var saved = processed ?? await intents.GetAsync(memberId, request.IntentId, ct) ?? pending;
@@ -141,7 +141,9 @@ public sealed class VentureIntentSetService(IVentureIntentSetRepository sets, II
         if (!string.Equals(request.TagFingerprint, fingerprint, StringComparison.Ordinal)
             || request.PreviewedAt is null || request.PreviewedAt > DateTimeOffset.UtcNow.AddMinutes(1))
             throw new ArgumentException("PRIMARY_INTENT_PREVIEW_REQUIRED");
-        request = request with { Tags = canonicalTags, TagFingerprint = fingerprint };
+        // Primary goals persist until replaced or removed. General/event visibility still uses its own expiry.
+        request = request with { Tags = canonicalTags, TagFingerprint = fingerprint,
+            ExpiresAt = new DateTimeOffset(9999, 12, 31, 0, 0, 0, TimeSpan.Zero) };
         return await sets.SaveAsync(memberId, request, async (replay, token) =>
         {
             var offer = await SaveComponentAsync(request.OfferIntentId, "OFFER", request.OfferText, replay, token);

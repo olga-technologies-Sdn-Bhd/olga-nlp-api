@@ -63,6 +63,7 @@ public sealed class NlpDbContext(DbContextOptions<NlpDbContext> options) : DbCon
         b.Entity<NlpIntentRow>(e =>
         {
             e.ToTable("nlp_intent");
+            e.Property(x => x.VentureIntentSetPk).HasColumnName("venture_intent_set_pk");
             e.HasKey(x => x.IntentId);
             e.HasIndex(x => new { x.ContextId, x.IntentType, x.Status, x.ExpiresAt }).HasDatabaseName("ix_nlp_intent_context_type_status_expiry");
             e.HasIndex(x => new { x.MemberId, x.Status }).HasDatabaseName("ix_nlp_intent_member_status");
@@ -361,6 +362,7 @@ public sealed class PostgresTransactionGuardInterceptor : DbTransactionIntercept
 
 public sealed class NlpIntentRow
 {
+    public long? VentureIntentSetPk { get; set; }
     public string IntentId { get; set; } = "";
     public string MemberId { get; set; } = "";
     public string ContextId { get; set; } = "";
