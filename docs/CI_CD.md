@@ -1,15 +1,13 @@
 # CI/CD operations
 
-The `build-test-deploy.yml` GitHub Actions workflow validates pull requests and deploys merged code using GitHub-hosted Linux runners.
+The `build-test-deploy.yml` GitHub Actions workflow runs on pushes to `develop` and manual dispatch. Pull requests and pushes to `main` do not trigger it.
 
 ## Delivery flow
 
 | Event | Result |
 | --- | --- |
-| Pull request into `develop` or `main` | Restore, release build, all test suites, and Docker build validation |
-| Push/merge to `develop` | Repeat validation, scan and publish an immutable image, deploy to `dev` |
-| Push/merge to `main` | Repeat validation, scan and publish an immutable image, deploy to `prd` |
-| Manual dispatch | Repeat validation and deploy the selected `dev` or `prd` environment |
+| Push or merge to `develop` | Build, test, scan, publish and deploy to `dev`. |
+| Manual dispatch | Build, test, scan, publish and deploy to the selected environment. Choose `develop` for `dev` (default) or `main` for `prd`. |
 
 Deployments use the image digest rather than a mutable tag. GitHub Actions concurrency cancels superseded development runs and serializes production runs.
 
@@ -39,7 +37,7 @@ The `job_workflow_ref` claim is not the federated credential subject. Grant the 
 
 Protect `prd` with required reviewers, prevent self-review, restrict it to `main`, and disable administrator bypass. Restrict `dev` to `develop`. Keep environment variables scoped to their environment.
 
-Protect `main` and `develop` with pull requests, at least one approval, resolved conversations, dismissal of stale approvals, no force pushes/deletions, and the required `Build and test` status check. Require branches to be current before merge. Configure a ruleset if repository administrators must also follow the policy.
+Protect `main` and `develop` with pull requests, at least one approval, resolved conversations, dismissal of stale approvals, and no force pushes/deletions. A required `Build and test` check can block merges because this workflow no longer runs on pull requests. Require branches to be current before merge. Configure a ruleset if repository administrators must also follow the policy.
 
 ## Development runtime
 
