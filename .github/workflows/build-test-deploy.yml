@@ -1,10 +1,9 @@
 name: build-test-deploy
+run-name: ${{ inputs.environment == 'prd' && '🔴 [PRD]' || '🟢 [DEV]' }} NLP API • ${{ github.ref_name }} • ${{ github.event_name == 'push' && 'Auto' || 'Manual' }}
 
 on:
-  pull_request:
-    branches: [develop, main]
   push:
-    branches: [develop, main]
+    branches: [develop]
   workflow_dispatch:
     inputs:
       environment:
@@ -17,9 +16,10 @@ on:
 permissions:
   contents: read
 
+# Supersede DEV runs. PRD runs queue separately without cancelling each other.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.environment || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ inputs.environment == 'prd' && github.run_id || 'dev' }}
+  cancel-in-progress: ${{ inputs.environment != 'prd' }}
 
 env:
   DOTNET_VERSION: 10.0.x
@@ -29,10 +29,16 @@ env:
 
 jobs:
   quality:
-    name: Build and test
+    name: ${{ inputs.environment == 'prd' && '🔴 [PRD]' || '🟢 [DEV]' }} Build and Test
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Verify production deployment source
+        if: inputs.environment == 'prd' && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main')
+        run: |
+          echo "::error::Production requires a manual run from main."
+          exit 1
+
       - name: Check out source
         uses: actions/checkout@v4
 
@@ -78,17 +84,19 @@ jobs:
         run: docker build --file src/Olga.Nlp.Worker/Dockerfile --tag olga-nlp-worker:ci .
 
   deploy:
-    name: Deploy ${{ github.event_name == 'workflow_dispatch' && inputs.environment || (github.ref == 'refs/heads/main' && 'prd' || 'dev') }}
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    name: ${{ inputs.environment == 'prd' && '🔴 [PRD]' || '🟢 [DEV]' }} Deploy API and Worker
+    concurrency:
+      group: ${{ github.workflow }}-deploy-${{ inputs.environment || 'dev' }}
+      queue: max
     needs: quality
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.environment || (github.ref == 'refs/heads/main' && 'prd' || 'dev') }}
+    environment: ${{ inputs.environment || 'dev' }}
     permissions:
       contents: read
       id-token: write
     env:
-      DEPLOY_ENVIRONMENT: ${{ github.event_name == 'workflow_dispatch' && inputs.environment || (github.ref == 'refs/heads/main' && 'prd' || 'dev') }}
+      DEPLOY_ENVIRONMENT: ${{ inputs.environment || 'dev' }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -173,6 +181,7 @@ jobs:
           exit-code: 1
 
       - name: Deploy image digests
+        id: publish
         shell: bash
         env:
           ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
@@ -248,11 +257,34 @@ jobs:
             sleep 15
           done
 
+          echo "api_revision=$api_revision" >> "$GITHUB_OUTPUT"
+          echo "worker_revision=$worker_revision" >> "$GITHUB_OUTPUT"
+          echo "checks=API Healthy, worker $running ($health)" >> "$GITHUB_OUTPUT"
+
+      - name: Write deployment summary
+        if: always()
+        env:
+          RESULT: ${{ job.status }}
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          CONTAINER_APP_NAME: ${{ vars.CONTAINER_APP_NAME }}
+          API_DIGEST: ${{ steps.api_image.outputs.digest }}
+          WORKER_DIGEST: ${{ steps.worker_image.outputs.digest }}
+          API_REVISION: ${{ steps.publish.outputs.api_revision }}
+          WORKER_REVISION: ${{ steps.publish.outputs.worker_revision }}
+          CHECKS: ${{ steps.publish.outputs.checks }}
+        run: |
+          fqdn=$(az containerapp show --name "$CONTAINER_APP_NAME" --resource-group "$AZURE_RESOURCE_GROUP" --query properties.configuration.ingress.fqdn -o tsv || true)
+          APP_URL=${fqdn:+https://$fqdn}
           {
-            echo "### NLP deployment"
-            echo "- Environment: \`${DEPLOY_ENVIRONMENT}\`"
-            echo "- API revision: \`${api_revision}\`"
-            echo "- API image: \`${api_image_ref}\`"
-            echo "- Worker revision: \`${worker_revision}\`"
-            echo "- Worker image: \`${worker_image_ref}\`"
+            echo "### NLP API deployment ($RESULT)"
+            echo "- Environment: \`$DEPLOY_ENVIRONMENT\`"
+            echo "- Branch: \`$GITHUB_REF_NAME\`"
+            echo "- Commit: [$GITHUB_SHA]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA)"
+            echo "- Triggered by: $GITHUB_TRIGGERING_ACTOR ($GITHUB_EVENT_NAME)"
+            echo "- Application: ${APP_URL:-Unavailable}"
+            echo "- Revision checks: ${CHECKS:-Not confirmed. See deployment logs.}"
+            echo "- API revision: \`${API_REVISION:-Unconfirmed}\`"
+            echo "- API image digest: \`${API_DIGEST:-Unavailable}\`"
+            echo "- Worker revision: \`${WORKER_REVISION:-Unconfirmed}\`"
+            echo "- Worker image digest: \`${WORKER_DIGEST:-Unavailable}\`"
           } >> "$GITHUB_STEP_SUMMARY"

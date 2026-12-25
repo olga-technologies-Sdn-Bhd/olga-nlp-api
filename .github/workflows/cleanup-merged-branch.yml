@@ -1,0 +1,45 @@
+name: Clean up merged branch
+run-name: "Clean up ${{ github.head_ref }} after PR #${{ github.event.number }}"
+
+on:
+  pull_request_target:
+    branches: [develop]
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  cleanup:
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref != 'develop' && github.head_ref != 'main' &&
+      github.head_ref != github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      # Never check out or run PR code with this token.
+      - name: Delete only the merged source revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ github.event.pull_request.head.ref }}
+          MERGED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          case "$SOURCE" in ''|main|develop) exit 0 ;; esac
+          ref="refs/heads/$SOURCE"
+          git check-ref-format "$ref"
+          [[ "$MERGED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init --bare --quiet "$RUNNER_TEMP/cleanup.git"
+          cd "$RUNNER_TEMP/cleanup.git"
+          gh auth setup-git
+          remote="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          current=$(git ls-remote --refs "$remote" "$ref" | cut -f1)
+          if [[ "$current" != "$MERGED_SHA" ]]; then
+            echo "Source branch has changed or was already removed. Skipping."
+            exit 0
+          fi
+          # The server must still see the exact PR head when deleting.
+          git push --force-with-lease="$ref:$MERGED_SHA" "$remote" ":$ref"
