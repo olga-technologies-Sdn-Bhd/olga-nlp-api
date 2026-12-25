@@ -70,6 +70,8 @@ public sealed class MatchContractTests : IClassFixture<ContractTestApplicationFa
             System.Text.Json.JsonSerializer.SerializeToElement(new { tags = preview.CanonicalTags }),
             Tags: preview.CanonicalTags, TagFingerprint: preview.TagFingerprint, PreviewedAt: preview.PreviewedAt);
         await SaveAsync(first);
+        var permanent = await client.GetFromJsonAsync<IntentDetailResponse>($"/v1/intents/{first.WantIntentId}", Json);
+        Assert.Equal(9999, permanent!.ExpiresAt.Year);
 
         var updatedPreview = await PreviewAsync(updatedOffer);
         var update = first with { IntentSetId = "contract-intent-set-2", OfferText = updatedOffer, PreviewedAt = updatedPreview.PreviewedAt };

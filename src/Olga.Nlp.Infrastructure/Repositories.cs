@@ -83,11 +83,11 @@ public sealed class IntentRepository(NlpDbContext db) : IIntentRepository
         if (version != $"\"{current}\"") throw new DomainConflictException("SHARING_CHANGED");
     }
 
-    public async Task UpsertProcessingAsync(Intent intent, string? expectedETag, CancellationToken ct, string? sharingVersion = null)
+    public async Task UpsertProcessingAsync(Intent intent, string? expectedETag, CancellationToken ct, string? sharingVersion = null, bool primary = false)
     {
         if (intent.ContextId != "GENERAL" || !db.Database.IsRelational())
         {
-            await SaveIntentAsync(intent, expectedETag, ct);
+            await SaveIntentAsync(intent, expectedETag, ct, primary);
             return;
         }
 
@@ -95,10 +95,10 @@ public sealed class IntentRepository(NlpDbContext db) : IIntentRepository
         {
             await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({intent.MemberId}, 0))", ct);
             await CheckSharingVersionAsync(intent.MemberId, sharingVersion, ct);
-            // The 029 compatibility trigger publishes only legacy, unversioned saves.
-            var mode = sharingVersion is null ? "off" : "on";
+            // A draft save cannot publish visibility, including during a rolling deployment.
+            var mode = "on";
             await db.Database.ExecuteSqlInterpolatedAsync($"SELECT set_config('olga.explicit_sharing', {mode}, true)", ct);
-            await SaveIntentAsync(intent, expectedETag, ct);
+            await SaveIntentAsync(intent, expectedETag, ct, primary);
         }
 
         if (db.Database.CurrentTransaction is not null)
@@ -115,7 +115,7 @@ public sealed class IntentRepository(NlpDbContext db) : IIntentRepository
         });
     }
 
-    private async Task SaveIntentAsync(Intent intent, string? expectedETag, CancellationToken ct)
+    private async Task SaveIntentAsync(Intent intent, string? expectedETag, CancellationToken ct, bool primary)
     {
         var row = await db.Intents.SingleOrDefaultAsync(x => x.IntentId == intent.IntentId, ct);
         if (row is null)
@@ -126,6 +126,8 @@ public sealed class IntentRepository(NlpDbContext db) : IIntentRepository
         else
         {
             if (row.MemberId != intent.MemberId) throw new DomainConflictException("INTENT_OWNER_MISMATCH");
+            if (!primary && row.VentureIntentSetPk is not null)
+                throw new DomainConflictException("PRIMARY_INTENT_PREVIEW_REQUIRED");
             if (string.IsNullOrWhiteSpace(expectedETag)) throw new DomainConflictException("IF_MATCH_REQUIRED");
             if (!ETagMatches(row, expectedETag)) throw new DomainConflictException("RESOURCE_VERSION_CONFLICT");
         }
